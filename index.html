@@ -7710,6 +7710,57 @@ function renderPapers() {
 // =====================================================================
 // REVIEW PANE — per-question notes post-scoring
 // =====================================================================
+const MANTHAN_MISTAKE_BOOK_URL = 'https://manthan-declutter.netlify.app/';
+
+/** Matches Manthan shared-types buildMistakePasteBlock / parseMistakeText. */
+function buildMistakePasteBlock(p) {
+  const paperLabels = { 'prelims-pyq': 'Prelims PYQ', 'prelims-mock': 'Prelims mock', 'mains-mock': 'Mains mock' };
+  const lines = [];
+  if (p.paper) lines.push(`Paper: ${paperLabels[p.paper] || p.paper}`);
+  else if (p.exam) lines.push('Paper: Prelims mock');
+  if (p.exam !== undefined) lines.push(`Exam: ${p.exam}`);
+  if (p.year !== undefined) lines.push(`Year: ${p.year}`);
+  if (p.subject !== undefined) lines.push(`Subject: ${p.subject}`);
+  if (p.topic !== undefined) lines.push(`Topic: ${p.topic}`);
+  if (p.question !== undefined) lines.push(`Question: ${p.question}`);
+  if (p.wrong !== undefined) lines.push(`What I got wrong: ${p.wrong}`);
+  if (p.correct !== undefined) lines.push(`Correct: ${p.correct}`);
+  if (p.note !== undefined) lines.push(`Note: ${p.note}`);
+  return lines.join('\n');
+}
+
+function buildEvaluatorMistakeBlock(test, qIdx) {
+  const notes = test.notes?.[qIdx] || {};
+  const subj = test.subjects?.[qIdx] || {};
+  const yourAns = test.responses?.[qIdx] || '—';
+  const correctAns = test.keys?.[qIdx] || '?';
+  const yearMatch = String(test.name || test.date || '').match(/\b(20\d{2})\b/);
+  const topic = [subj.theme, subj.subtheme].filter(Boolean).join(' › ');
+  const noteParts = [notes.wrong, notes.concept, notes.misc].filter(Boolean);
+  return buildMistakePasteBlock({
+    paper: 'prelims-mock',
+    exam: `${test.id} — ${test.name || 'Prelims test'}`,
+    year: yearMatch ? parseInt(yearMatch[1], 10) : undefined,
+    subject: subj.subject || undefined,
+    topic: topic || undefined,
+    question: `Q${qIdx + 1} (${test.type || 'GS'})`,
+    wrong: `Marked ${yourAns}`,
+    correct: `Answer key: ${correctAns}`,
+    note: noteParts.length ? noteParts.join('\n\n') : undefined,
+  });
+}
+
+async function sendToMistakeBook(btn, test, qIdx) {
+  const block = buildEvaluatorMistakeBlock(test, qIdx);
+  const subject = test.subjects?.[qIdx]?.subject || '';
+  try {
+    await copyToClipboard(block, btn || null);
+  } catch (_) { /* still open Manthan; user can paste manually */ }
+  const q = new URLSearchParams({ mistakeBook: '1', import: '1' });
+  if (subject) q.set('subject', subject);
+  window.open(`${MANTHAN_MISTAKE_BOOK_URL}?${q.toString()}`, '_blank', 'noopener');
+}
+
 function refreshReviewSelector() {
   const sel = document.getElementById('rv-test-sel');
   if (!sel) return;
@@ -7794,8 +7845,19 @@ function renderReview() {
       ${tagChips}
       ${curSubj.subject ? `<span style="font-size:10px;color:var(--text-muted);">${curSubj.subject}${curSubj.theme?' › '+curSubj.theme:''}</span>` : ''}
       ${impStr}${bmStr}
-      <button id="rv-note-btn-${i}" style="margin-left:auto;background:none;border:none;cursor:pointer;font-size:13px;color:${hasNote?'var(--warn)':'var(--text-muted)'};">${hasNote?'📝':'📋'}</button>
+      ${res === 'W' ? `<button type="button" class="rv-mb-btn" data-q="${i}" title="Copy to clipboard and open Manthan Mistake Book" style="margin-left:auto;font-size:10px;padding:3px 8px;border-radius:6px;border:1px solid var(--primary);background:var(--card-bg);color:var(--primary);cursor:pointer;white-space:nowrap;">Add to Mistake Book</button>` : '<span style="margin-left:auto"></span>'}
+      <button id="rv-note-btn-${i}" style="background:none;border:none;cursor:pointer;font-size:13px;color:${hasNote?'var(--warn)':'var(--text-muted)'};">${hasNote?'📝':'📋'}</button>
     `;
+
+  if (res === 'W') {
+    const mbBtn = header.querySelector('.rv-mb-btn');
+    if (mbBtn) {
+      mbBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        void sendToMistakeBook(mbBtn, test, i);
+      });
+    }
+  }
 
     // Detail panel
     const detail = document.createElement('div');
