@@ -1948,6 +1948,8 @@
 // =================== STATE ===================
 let inputMode = 'text';
 let uploadedImages = [];
+/** Original files the pages came from (answer PDF / photos), saved to the private vault after evaluation. */
+let uploadedFiles = [];
 let lastResult = null;
 let currentMaxMarks = 10;
 let lastConsensus = null;
@@ -2473,6 +2475,7 @@ $('clearBtn').addEventListener('click', () => {
   $('answer').value = '';
   $('selfScore').value = '';
   uploadedImages = [];
+  uploadedFiles = [];
   renderPreviews();
   $('result').style.display = 'none';
   $('errorBox').innerHTML = '';
@@ -2495,8 +2498,8 @@ async function handleFiles(files) {
   $('status').innerHTML = '<span class="spinner"></span>Processing files...';
   for (const f of files) {
     try {
-      if (f.type === 'application/pdf') await processPdf(f);
-      else if (f.type.startsWith('image/')) await processImage(f);
+      if (f.type === 'application/pdf') { await processPdf(f); uploadedFiles.push(f); }
+      else if (f.type.startsWith('image/')) { await processImage(f); uploadedFiles.push(f); }
     } catch (e) {
       showError('Failed to process ' + f.name + ': ' + e.message);
     }
@@ -2995,36 +2998,41 @@ $('evalBtn').addEventListener('click', async () => {
     const ts = Date.now();
     const rawImages = isVision ? uploadedImages.map(img => img.dataUrl) : [];
 
-    // try uploading to GitHub repo; fall back to storing base64 locally
-    let imageUrls = [];
-    let imagesFallback = [];
-    if (isVision && rawImages.length) {
-      const ghToken = localStorage.getItem(GH_TOKEN_KEY);
-      if (ghToken) {
-        $('status').innerHTML = '<span class="spinner"></span>Saving images to GitHub…';
-        const uploaded = await uploadImagesToRepo(rawImages, ts);
-        // for each page: use repo URL if succeeded, else keep base64
-        imageUrls = uploaded.map((url, i) => url || null);
-        imagesFallback = rawImages.map((b64, i) => uploaded[i] ? null : b64);
-      } else {
-        // no token — store base64 in localStorage
-        imagesFallback = rawImages;
-      }
-    }
-
-    saveToHistory({
+    // Save the original answer files (PDF / photos) + this evaluation to the PRIVATE vault repo
+    // (prelims-pipeline.js → window.PrelimsVault). Nothing goes to the public upsc-evaluator repo.
+    // Without a token, or if the upload fails, page images are kept in this browser as before.
+    const imageUrls = [];
+    let imagesFallback = isVision ? rawImages : [];
+    let vaultFiles = [];
+    const vault = window.PrelimsVault;
+    const entry = {
       ts,
       paper, wordLimit, maxMarks,
       model: isConsensus ? 'consensus' : isAllVision ? 'all-vision' : isAllText ? 'all-text' : isAllModels ? 'all-models' : model,
       question, answer: isVision ? '(images)' : answer,
-      imageUrls,      // GitHub raw URLs (preferred — no localStorage cost)
-      images: imagesFallback.filter(Boolean), // base64 fallback for pages that failed upload
       score: lastResult.total_score, grade: lastResult.grade,
       verdict: lastResult.verdict,
       selfScore: selfScore || null,
       weaknesses: lastResult.weaknesses || [],
       missing_points: lastResult.missing_points || [],
       result: lastResult
+    };
+    if (vault && localStorage.getItem(GH_TOKEN_KEY)) {
+      try {
+        $('status').innerHTML = '<span class="spinner"></span>Saving answer + evaluation to GitHub…';
+        vaultFiles = await vault.saveMainsEvaluation(ts, { ...entry, vaultFiles: [] }, isVision ? uploadedFiles : []);
+        if (vaultFiles.length) imagesFallback = []; // the original file is in GitHub; no need to keep page images here
+      } catch (err) {
+        console.warn('Vault save failed; keeping page images in this browser.', err);
+        showError('Evaluation saved here, but not to GitHub: ' + err.message);
+      }
+    }
+
+    saveToHistory({
+      ...entry,
+      imageUrls,      // older entries: public GitHub raw URLs
+      images: imagesFallback.filter(Boolean), // page images kept in this browser (no token / upload failed)
+      vaultFiles,     // original answer PDF / photos in the private vault
     });
     updateSrs(question, lastResult.total_score, maxMarks);
 
@@ -3424,7 +3432,19 @@ function exportFullBackupToFile(statusEl) {
 function saveToHistory(entry) {
   const h = loadHistory();
   h.push(entry);
-  saveHistory(h);
+  try {
+    saveHistory(h);
+  } catch (err) {
+    // Browser storage is ~5 MB; page photos stored as base64 fill it fast and the save would fail silently.
+    // Keep the evaluation, drop stored page images (GitHub image URLs are kept).
+    h.forEach(e => { if (e.images && e.images.length) e.images = []; });
+    try {
+      saveHistory(h);
+      alert('Saved this evaluation, but browser storage was full, so stored page photos were removed from history. Export a full backup to be safe.');
+    } catch (err2) {
+      alert('Could not save this evaluation to history: browser storage is full. Export a full backup, then clear old history.');
+    }
+  }
 }
 function renderHistory() {
   const h = loadHistory();
@@ -3515,7 +3535,10 @@ function renderHistory() {
 
         ${isImageAnswer ? `<div style="margin-bottom:10px;">
           <div style="font-size:11px;font-weight:700;color:var(--text-muted);margin-bottom:6px;">📷 UPLOADED PAGES${savedImages.length ? ' (' + savedImages.length + ')' : ''}</div>
-          ${savedImages.length
+          ${(e.vaultFiles || []).length
+            ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;">${e.vaultFiles.map(p =>
+                `<button type="button" class="p-btn p-btn-ghost" data-vault-file="${escapeHtml(p)}" style="font-size:12px;padding:5px 12px;">📄 ${escapeHtml(p.split('/').pop())} (GitHub)</button>`).join('')}</div>`
+            : savedImages.length
             ? savedImages.map((src, pi) =>
                 `<img src="${src}" alt="page ${pi+1}" style="width:100%;border-radius:6px;border:1px solid var(--border);display:block;margin-bottom:6px;" />`
               ).join('')

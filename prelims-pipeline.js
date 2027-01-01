@@ -341,6 +341,50 @@
     } catch (e) { if (w) w.close(); alert(e.message); }
   }
 
+  /** Opens any vault file (PDF or image) in a new tab. */
+  async function openVaultFile(path) {
+    const ext = path.split('.').pop().toLowerCase();
+    const type = ext === 'pdf' ? 'application/pdf' : ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg';
+    const w = window.open('', '_blank');
+    try {
+      const blob = await vaultGetBlob(path);
+      if (!blob) { if (w) w.close(); alert('Not found in the vault: ' + path); return; }
+      const url = URL.createObjectURL(new Blob([blob], { type }));
+      if (w) w.location = url; else window.location.href = url;
+    } catch (e) { if (w) w.close(); alert(e.message); }
+  }
+
+  /**
+   * Mains: saves the original answer files + the evaluation to the vault, and updates mains/index.json.
+   *   mains/<ts>/answer-1.pdf (or .jpg/.png), mains/<ts>/evaluation.json, mains/index.json
+   * Returns the saved file paths (for the History entry).
+   */
+  async function saveMainsEvaluation(ts, entry, files) {
+    const base = `mains/${ts}`;
+    const paths = [];
+    for (let i = 0; i < (files || []).length; i++) {
+      const f = files[i];
+      const ext = (f.name.split('.').pop() || (f.type === 'application/pdf' ? 'pdf' : 'jpg')).toLowerCase().replace(/[^a-z0-9]/g, '');
+      const path = `${base}/answer-${i + 1}.${ext}`;
+      await vaultPut(path, bufToB64(await f.arrayBuffer()), `mains ${ts}: answer file ${i + 1}`);
+      paths.push(path);
+    }
+    const record = { ...entry, vaultFiles: paths };
+    await vaultPut(`${base}/evaluation.json`, textToB64(JSON.stringify(record, null, 1)), `mains ${ts}: evaluation`);
+    const index = (await vaultGetJson('mains/index.json')) || [];
+    const row = {
+      ts, date: new Date(ts).toISOString().slice(0, 10), paper: entry.paper, maxMarks: entry.maxMarks,
+      question: String(entry.question || '').slice(0, 200), score: entry.score, grade: entry.grade, files: paths,
+    };
+    const at = index.findIndex((x) => x.ts === ts);
+    if (at >= 0) index[at] = row; else index.push(row);
+    await vaultPut('mains/index.json', textToB64(JSON.stringify(index, null, 1)), `mains index: ${ts}`);
+    return paths;
+  }
+
+  // Used by the Mains evaluator in index.html.
+  window.PrelimsVault = { saveMainsEvaluation, openVaultFile, repo: vaultRepo };
+
   // =====================================================================
   // PDF + LLM extraction
   // =====================================================================
@@ -1479,6 +1523,8 @@ DATA: ${JSON.stringify(compact)}`;
     document.addEventListener('click', async (e) => {
       const pdf = e.target.closest('[data-pdf]');
       if (pdf) { openVaultPdf(pdf.dataset.pdf); return; }
+      const vf = e.target.closest('[data-vault-file]');
+      if (vf) { e.stopPropagation(); openVaultFile(vf.dataset.vaultFile); return; }
       const open = e.target.closest('[data-open-mb]');
       if (open) { Object.assign(mb, { test: open.dataset.openMb, bucket: '', subject: '', theme: '', reason: '' }); showPane('mistakes'); return; }
       const topic = e.target.closest('[data-mb-subject]');
