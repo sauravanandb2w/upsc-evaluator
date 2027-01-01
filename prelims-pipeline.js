@@ -609,12 +609,25 @@
    *  for ~15 questions, plus the "thinking" tokens newer models spend before answering. */
   const ANALYSE_MAX_TOKENS = 12000;
 
+  /** Last model that answered successfully in this run; single calls (feedback) use it instead of a used-up main model. */
+  let lastGoodModel = null;
+
   async function llmJson(prompt, setup, onWait, label = '', llmOpts = {}) {
     for (let attempt = 0; ; attempt++) {
       try {
         return await callLLM(setup.provider, setup.model, prompt, setup.key, null, true, { maxTokens: ANALYSE_MAX_TOKENS });
       } catch (e) {
         if (llmOpts.noRetry) throw e; // the scheduler decides: wait, or give this part to another model
+        // Out of quota for today / retired: switch to a model that works instead of waiting.
+        if (isDailyQuota(e) || isModelGone(e) || (e.isRateLimit && attempt >= 1)) {
+          if (isDailyQuota(e)) markQuotaOut(setup.model); else if (isModelGone(e)) markGone(setup.model);
+          const alt = [lastGoodModel, ...helperCandidates(setup, [setup.model])].find((m) => m && m !== setup.model && !quotaOut(m) && !goneModels.has(m));
+          if (alt) {
+            liveLog(`🔀 ${label}${setup.model} can't answer now; using ${alt}`, 'warn');
+            setup = { ...setup, model: alt };
+            continue;
+          }
+        }
         if (isTransient(e) && attempt < 6) {
           const wait = e.isRateLimit ? Math.min(e.retryAfter || 30, 65) : Math.min(5 * 2 ** attempt, 45);
           const why = e.isRateLimit ? 'rate limited' : (/Failed to fetch|NetworkError/i.test(e.message) ? 'network error' : 'model busy (' + (e.message.match(/\d{3}/) || ['5xx'])[0] + ')');
@@ -639,7 +652,8 @@
    */
   const SPREAD_KEY = 'upsc_analyse_spread';
   const EXTRA_MODELS = {
-    gemini: ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-3.5-flash'],
+    // 3.5 Flash-Lite did the best job as a helper in real runs; 3.1 Flash-Lite often returned empty answers.
+    gemini: ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-3.1-flash', 'gemini-2.5-flash', 'gemini-3.1-flash-lite', 'gemini-2.5-flash-lite'],
     groq: ['openai/gpt-oss-120b', 'qwen/qwen3.6-27b', 'openai/gpt-oss-20b'],
   };
   const LANE_START = { gemini: 2, groq: 1, openrouter: 4 };
@@ -668,7 +682,9 @@
     const available = new Set(options);
     const ok = (id) => id !== setup.model && !exclude.includes(id) && available.has(id) && !goneModels.has(id) && !quotaOut(id);
     const preferred = (EXTRA_MODELS[setup.provider] || []).filter(ok);
-    const others = options.filter((id) => ok(id) && !preferred.includes(id) && /flash|mini|fast|lite|20b|8b/i.test(id));
+    // Text models only: image / audio / TTS / embedding / live models can't read a PDF part and return JSON.
+    const notText = /image|imagen|tts|audio|speech|embed|live|veo|vision-only|native/i;
+    const others = options.filter((id) => ok(id) && !preferred.includes(id) && !notText.test(id) && /flash|mini|fast|lite|20b|8b/i.test(id));
     return [...preferred, ...others];
   }
   function laneModels(setup) {
@@ -714,9 +730,11 @@
         if (!queue.length && !active) { resolve(failed); return; }
         const now = Date.now();
         while (queue.length) {
-          const lane = lanes.filter((l) => !l.off && l.cooldown <= now && l.inFlight < Math.floor(l.limit)).sort((a, b) => a.inFlight - b.inFlight)[0];
-          if (!lane) break;
+          const free = lanes.filter((l) => !l.off && l.cooldown <= now && l.inFlight < Math.floor(l.limit)).sort((a, b) => a.inFlight - b.inFlight);
+          if (!free.length) break;
           const job = queue.shift();
+          // Prefer a model this part hasn't already failed on.
+          const lane = free.find((l) => !(job.avoid || []).includes(l.model)) || free[0];
           lane.inFlight++;
           active++;
           run(job, lane);
@@ -729,9 +747,30 @@
       const run = async (job, lane) => {
         try {
           await work(job.item, job.i, { ...setup, model: lane.model });
+          lastGoodModel = lane.model;
           lane.limit = Math.min(max, lane.limit + 0.5);
           lane.strikes = 0;
         } catch (e) {
+          if (e.emptySuspect) {
+            lane.empties = (lane.empties || 0) + 1;
+            job.avoid = [...(job.avoid || []), lane.model];
+            job.tries++;
+            if (lane.empties >= 2 && lanes.some((l) => l !== lane && !l.off)) {
+              lane.off = true;
+              liveLog(`🚫 ${lane.model} keeps returning empty answers for parts that have questions; not using it for this run`, 'warn');
+            } else if (!lanes.some((l) => l !== lane && !l.off)) {
+              const next = helperCandidates(setup, lanes.map((l) => l.model))[0];
+              if (next) lanes.push({ model: next, inFlight: 0, limit: start, cooldown: 0, strikes: 0, off: false });
+            }
+            if (job.tries <= 3) {
+              liveLog(`↻ ${opts.name || 'part'} ${job.i + 1}: ${lane.model} found nothing; trying another model`, 'warn');
+              queue.unshift(job);
+            } else {
+              failed.push(job.i);
+              if (opts.onFail) opts.onFail(job.i, e);
+            }
+            return;
+          }
           if (isModelGone(e) || isDailyQuota(e)) {
             // The model can't be used (retired for your key, or today's free quota is used up): stop using it,
             // bring in the next helper model if there is one, and give the part back without counting a try.
@@ -759,9 +798,21 @@
             lane.strikes++;
             // Rate-limited 3 times in a row usually means that model's quota is used up for now: stop using it
             // for this run, as long as another model is still working.
-            if (lane.strikes >= 3 && lanes.some((l) => l !== lane && !l.off)) {
-              lane.off = true;
-              liveLog(`🚫 ${lane.model} keeps hitting its limit (quota may be used up), leaving the rest to ${lanes.filter((l) => !l.off).map((l) => l.model).join(' + ')}`, 'warn');
+            if (lane.strikes >= 3) {
+              // Limited 3 times in a row: its quota is probably used up. Bring in the next model of this provider
+              // (e.g. a Flash-Lite) if no other model is working, then stop using this one.
+              if (!lanes.some((l) => l !== lane && !l.off)) {
+                const next = helperCandidates(setup, lanes.map((l) => l.model))[0];
+                if (next) lanes.push({ model: next, inFlight: 0, limit: start, cooldown: 0, strikes: 0, off: false });
+              }
+              if (lanes.some((l) => l !== lane && !l.off)) {
+                lane.off = true; // for this run only (it may just be the per-minute limit)
+                const left = lanes.filter((l) => !l.off).map((l) => l.model);
+                liveLog(`🚫 ${lane.model} keeps hitting its limit (quota probably used up for now), switching to ${left.join(' + ')} for this run`, 'warn');
+                if (typeof liveModel === 'function') liveModel({ ...setup, model: left[0] });
+                queue.unshift(job);
+                return;
+              }
             }
             const others = lanes.filter((l) => l !== lane && !l.off).map((l) => l.model);
             liveLog(`⏸️ ${lane.model} ${why}: pausing it ${wait}s${others.length ? `, ${others.join(' + ')} keeps going` : ''} (${opts.name || 'part'} ${job.i + 1} goes back in the queue)`, 'warn');
@@ -780,11 +831,27 @@
     });
   }
 
+  /**
+   * Some models answer {"questions":[…]} or a bare array instead of {"items":[…]}, or call the number
+   * "question_number". Accept all of those.
+   */
+  function pickItems(r) {
+    let arr = Array.isArray(r) ? r : Array.isArray(r && r.items) ? r.items : null;
+    if (!arr && r && typeof r === 'object') arr = Object.values(r).find((v) => Array.isArray(v) && v.some((x) => x && typeof x === 'object')) || null;
+    return (arr || []).filter((x) => x && typeof x === 'object').map((x) => ({
+      ...x, q: x.q ?? x.question_number ?? x.questionNumber ?? x.number ?? x.qno ?? x.id,
+    }));
+  }
+  /** How many question-number markers ("Q.12)", "12.", "Question 12") a text part seems to contain. */
+  function questionMarkers(text) {
+    return (String(text).match(/(^|\n)\s*(?:Q(?:uestion)?\s*\.?\s*)?\d{1,3}\s*[).:]/gi) || []).length;
+  }
+
   /** One chunk → items[]. If the model returns broken JSON (often truncation), retries once as two halves. */
   async function extractChunk(buildPrompt, text, setup, onWait, depth = 0, label = '', llmOpts = {}) {
     try {
       const r = await llmJson(buildPrompt(text), setup, onWait, label, llmOpts);
-      return Array.isArray(r && r.items) ? r.items : [];
+      return pickItems(r);
     } catch (e) {
       if (!e.isRateLimit && depth < 1 && /Invalid JSON|Empty response/.test(e.message) && text.length > 2500) {
         const mid = Math.floor(text.length / 2);
@@ -958,6 +1025,7 @@ DATA: ${JSON.stringify(compact)}`;
     const base = `tests/${test.id}`;
     const onWait = (s) => progress('wait', `AI provider busy or rate limiting: waiting ${s}s, then continuing…`, 'warn');
     liveStart(`Analysing ${test.name}…`);
+    lastGoodModel = null;
     try {
       const setup = llmSetup();
       const n = P.qCount(test.type, test.numQ);
@@ -993,6 +1061,11 @@ DATA: ${JSON.stringify(compact)}`;
         const t0 = Date.now();
         liveLog(`→ ${label}sent ${chunk.length.toLocaleString()} chars to ${cs.model}`);
         const items = await extractChunk((t) => solutionPrompt(test.type, n, t), chunk, cs, onWait, 0, label, { noRetry: true });
+        if (!items.some((x) => normAnswer(x.answer)) && questionMarkers(chunk) >= 2) {
+          const e = new Error(`${cs.model} found no answers in a part that has questions`);
+          e.emptySuspect = true;
+          throw e;
+        }
         solItems = solItems.concat(items);
         solDone++;
         livePhase('key', solDone / solChunks.length);
@@ -1130,10 +1203,10 @@ DATA: ${JSON.stringify(compact)}`;
         summary: null,
         questions,
       };
-      liveLog(`📊 Score ${scored.score}/${scored.total} · asking ${setup.model} for feedback…`);
+      liveLog(`📊 Score ${scored.score}/${scored.total} · asking ${lastGoodModel || setup.model} for feedback…`);
       try {
-        analysis.summary = await llmJson(summaryPrompt(analysis), setup, onWait, 'Feedback: ');
-        liveLog(`← Feedback (${setup.model}): "${String(analysis.summary.headline || '').slice(0, 140)}"`, 'ok');
+        analysis.summary = await llmJson(summaryPrompt(analysis), { ...setup, model: lastGoodModel || setup.model }, onWait, 'Feedback: ');
+        liveLog(`← Feedback (${lastGoodModel || setup.model}): "${String(analysis.summary.headline || '').slice(0, 140)}"`, 'ok');
         livePhase('summary', 1);
         progress('stats', 'Analysis and AI feedback ready.', 'done');
       } catch (e) {
