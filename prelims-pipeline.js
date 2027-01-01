@@ -469,12 +469,40 @@
     return pages;
   }
 
+  /**
+   * Analyse uses its own model choice (not the Mains "All Vision Models" / consensus options):
+   * a fast, long-context model that returns clean JSON. Changeable in Analyse → step 3; remembered per provider.
+   */
+  const ANALYSE_DEFAULT = { gemini: 'gemini-3.5-flash', groq: 'openai/gpt-oss-120b', openrouter: 'google/gemini-2.5-flash' };
+  const ANALYSE_MODEL_KEY = (provider) => 'upsc_analyse_model_' + provider;
+  const currentProvider = () => ($id('p-provider-sel') && $id('p-provider-sel').value) || getActiveProvider();
+  function analyseModels(provider) {
+    const seen = new Set();
+    return ((PROVIDERS[provider] || {}).models || []).filter((m) => !m.id.startsWith('__') && !seen.has(m.id) && seen.add(m.id));
+  }
+  function analyseModelFor(provider) {
+    const list = analyseModels(provider);
+    let saved = '';
+    try { saved = localStorage.getItem(ANALYSE_MODEL_KEY(provider)) || ''; } catch { /* storage blocked */ }
+    const ok = (id) => list.some((m) => m.id === id);
+    return ok(saved) ? saved : ok(ANALYSE_DEFAULT[provider]) ? ANALYSE_DEFAULT[provider] : (list[0] || {}).id;
+  }
+  function fillAnalyseModel() {
+    const sel = $id('pp-model');
+    if (!sel) return;
+    const provider = currentProvider();
+    const pick = analyseModelFor(provider);
+    sel.innerHTML = analyseModels(provider).map((m) =>
+      `<option value="${esc(m.id)}" ${m.id === pick ? 'selected' : ''}>${esc(m.name.replace(/\s*\(vision\)/i, ''))}${m.id === ANALYSE_DEFAULT[provider] ? ' · recommended' : ''}</option>`).join('');
+    const label = $id('pp-model-provider');
+    if (label) label.textContent = (PROVIDERS[provider] || {}).name || provider;
+  }
+
   function llmSetup() {
-    const provider = ($id('p-provider-sel') && $id('p-provider-sel').value) || getActiveProvider();
+    const provider = currentProvider();
     const cfg = PROVIDERS[provider];
     if (!cfg) throw new Error('Unknown provider ' + provider);
-    let model = ($id('p-model-sel') && $id('p-model-sel').value) || '';
-    if (!model || model.startsWith('__')) model = (cfg.models.find((m) => !m.id.startsWith('__')) || {}).id;
+    const model = ($id('pp-model') && $id('pp-model').value) || analyseModelFor(provider);
     const key = localStorage.getItem(cfg.storageKey) || '';
     if (!key) throw new Error(`Add your ${cfg.name} API key in Settings first.`);
     return { provider, model, key };
@@ -494,6 +522,24 @@
         throw e;
       }
     }
+  }
+
+  /** Parallel AI calls: Groq's free tier rate-limits hard, so fewer at once there. */
+  function poolSize(setup) {
+    return setup.provider === 'groq' ? 2 : 4;
+  }
+
+  /** Runs worker over items with `limit` in flight; stops starting new ones once done() is true. */
+  async function runPool(items, limit, worker, done) {
+    let next = 0;
+    const lane = async () => {
+      while (next < items.length) {
+        if (done && done()) return;
+        const i = next++;
+        await worker(items[i], i);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(limit, items.length) }, lane));
   }
 
   /** One chunk → items[]. If the model returns broken JSON (often truncation), retries once as two halves. */
@@ -596,12 +642,22 @@ DATA: ${JSON.stringify(compact)}`;
       progress('pdf', `Read ${qpPages.length} QP pages and ${solPages.length} solution pages.`, 'done');
 
       // 1) Answer key, explanations, subject/topic for every question
-      const solChunks = chunkPages(solPages);
+      // Bigger chunks + several AI calls at once (was: small chunks one by one, ~10+ min for a long solution booklet).
+      const solChunks = chunkPages(solPages, 20000, 1500);
       let solItems = [];
-      for (let i = 0; i < solChunks.length; i++) {
-        progress('key', `Extracting answer key and topics… part ${i + 1}/${solChunks.length}`, 'run');
-        solItems = solItems.concat(await extractChunk((t) => solutionPrompt(test.type, n, t), solChunks[i], setup, onWait));
-      }
+      const haveAll = () => {
+        const m = mergeItems(solItems);
+        for (let q = 1; q <= n; q++) if (!(m[q] && m[q].answer && m[q].subject)) return false;
+        return true;
+      };
+      let solDone = 0;
+      progress('key', `Extracting answer key and topics… 0/${solChunks.length} parts`, 'run');
+      await runPool(solChunks, poolSize(setup), async (chunk) => {
+        const items = await extractChunk((t) => solutionPrompt(test.type, n, t), chunk, setup, onWait);
+        solItems = solItems.concat(items);
+        solDone++;
+        progress('key', `Extracting answer key and topics… ${solDone}/${solChunks.length} parts`, 'run');
+      }, haveAll);
       const sol_ = mergeItems(solItems);
 
       // Manual keys (Answer Key pane) win; extracted keys fill the gaps.
@@ -633,16 +689,22 @@ DATA: ${JSON.stringify(compact)}`;
       // Every question with a key, so E3 (sure & correct) questions can be reviewed in the Mistake Book too.
       const wanted = questions.filter((q) => BOOK_BUCKETS.includes(q.bucket)).map((q) => q.q);
       if (wanted.length) {
-        const qpChunks = chunkPages(qpPages);
+        const qpChunks = chunkPages(qpPages, 16000, 1200);
         let qItems = [];
-        for (let i = 0; i < qpChunks.length; i++) {
+        const stillWanted = () => {
           const found = new Set(qItems.map((x) => parseInt(x.q, 10)));
-          const still = wanted.filter((q) => !found.has(q));
-          if (!still.length) break;
-          progress('qtext', `Reading question text for ${wanted.length} mistakes… part ${i + 1}/${qpChunks.length}`, 'run');
-          qItems = qItems.concat((await extractChunk((t) => questionPrompt(still, t), qpChunks[i], setup, onWait))
+          return wanted.filter((q) => !found.has(q));
+        };
+        let qDone = 0;
+        progress('qtext', `Reading question text for ${wanted.length} questions… 0/${qpChunks.length} parts`, 'run');
+        await runPool(qpChunks, poolSize(setup), async (chunk) => {
+          const still = stillWanted();
+          if (!still.length) return;
+          qItems = qItems.concat((await extractChunk((t) => questionPrompt(still, t), chunk, setup, onWait))
             .filter((x) => still.includes(parseInt(x.q, 10))));
-        }
+          qDone++;
+          progress('qtext', `Reading question text for ${wanted.length} questions… ${qDone}/${qpChunks.length} parts`, 'run');
+        }, () => !stillWanted().length);
         const qMap = mergeItems(qItems);
         questions.forEach((q) => {
           const m = qMap[q.q];
@@ -974,8 +1036,11 @@ DATA: ${JSON.stringify(compact)}`;
           <div class="pp-muted">Re-running a test? Leave these empty to reuse the PDFs already in GitHub.</div>
         </div></div>
         <div class="pp-card"><div class="pp-step-no">3</div><div class="pp-step-body">
-          <button class="p-btn p-btn-primary" id="pp-run">Run analysis →</button>
-          <span class="pp-muted">Uses the AI provider/model picked at the top right.</span>
+          <div class="pp-model-row">
+            <label class="pp-model">AI model <span class="pp-muted">(<span id="pp-model-provider"></span>, change provider at the top right)</span>
+              <select id="pp-model" class="p-select"></select></label>
+            <button class="p-btn p-btn-primary" id="pp-run">Run analysis →</button>
+          </div>
           <details class="pp-vault"><summary>GitHub vault: <b id="pp-vault-name">${esc(vaultRepo())}</b> <span id="pp-vault-status"></span></summary>
             <div class="pp-vault-body">
               <input id="pp-vault-input" class="p-input" value="${esc(vaultRepo())}" placeholder="owner/repo" />
@@ -1001,6 +1066,10 @@ DATA: ${JSON.stringify(compact)}`;
       $id('pp-' + k).addEventListener('change', (e) => {
         $id(`pp-${k}-name`).textContent = e.target.files[0] ? e.target.files[0].name : 'Choose file';
       });
+    });
+    fillAnalyseModel();
+    $id('pp-model').addEventListener('change', (e) => {
+      try { localStorage.setItem(ANALYSE_MODEL_KEY(currentProvider()), e.target.value); } catch { /* storage blocked */ }
     });
     $id('pp-run').addEventListener('click', runPipeline);
     $id('pp-vault-input').addEventListener('change', (e) => {
@@ -1757,6 +1826,10 @@ DATA: ${JSON.stringify(compact)}`;
     document.querySelectorAll('.prelims-sub-btn[data-pane="analyse"]').forEach((b) => b.addEventListener('click', renderAnalysePane));
     document.querySelectorAll('.prelims-sub-btn[data-pane="mistakes"]').forEach((b) => b.addEventListener('click', () => renderMistakePane(false)));
     document.querySelectorAll('.prelims-sub-btn[data-pane="progress"]').forEach((b) => b.addEventListener('click', () => renderProgressPane(false)));
+
+    // Analyse: refresh its model list when the provider changes at the top right.
+    const provSel = $id('p-provider-sel');
+    if (provSel) provSel.addEventListener('change', () => setTimeout(fillAnalyseModel, 0));
 
     // Log Test: question count follows the paper type (100 GS / 80 CSAT) until you change it.
     const typeSel = $id('p-type');

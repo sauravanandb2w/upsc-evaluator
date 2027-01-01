@@ -278,3 +278,8 @@ button.pp-weak-item:hover { outline: 2px solid var(--danger); }
 .pp-reason-toggle .pp-muted { font-weight: 400; font-size: 11px; margin-left: 4px; }
 .pp-reason-list { display: none; flex-wrap: wrap; gap: 4px; width: 100%; }
 .pp-reasons.open .pp-reason-list { display: flex; }
+
+/* Analyse: model picker next to Run */
+.pp-model-row { display: flex; align-items: flex-end; gap: 10px; flex-wrap: wrap; }
+.pp-model { display: flex; flex-direction: column; gap: 4px; font-size: 12px; font-weight: 600; color: var(--text-soft); flex: 1; min-width: 220px; }
+.pp-model .p-select { width: 100%; font-size: 13px; padding: 8px 10px; }
