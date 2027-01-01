@@ -152,7 +152,68 @@
     return { overall, byLevel, addons, bySubject, weakTopics, breakEven };
   }
 
-  window.PrelimsPipelineCore = { normAnswer, chunkPages, mergeItems, levelOf, bucketOf, computeStats };
+  /** Verdict for a guess level from your own history: attempt, borderline, skip, or need more data. */
+  function attemptVerdict(c, breakEven, C, W) {
+    const acc = c.attempted ? c.correct / c.attempted : 0;
+    const perAttempt = round2(acc * C + (1 - acc) * W);
+    let verdict = 'borderline';
+    if (c.attempted < 8) verdict = 'more-data';
+    else if (acc >= breakEven + 0.08) verdict = 'attempt';
+    else if (acc <= breakEven - 0.03) verdict = 'skip';
+    return { acc: Math.round(acc * 100), perAttempt, verdict, attempted: c.attempted, net: c.net };
+  }
+
+  /** Cross-test aggregation for the Progress tab. analyses: analysis.json objects of ONE paper type. */
+  function aggregateProgress(analyses, C, W) {
+    const tests = analyses.slice().sort((a, b) => String(a.date).localeCompare(String(b.date)) || String(a.testId).localeCompare(String(b.testId)));
+    const levels = {};
+    LEVELS.forEach((l) => (levels[l] = emptyCounts()));
+    const addons = { T: emptyCounts(), R: emptyCounts() };
+    const subjects = {};
+    const topics = {};
+    const rows = tests.map((a) => {
+      const o = a.stats.overall;
+      const e3 = a.stats.byLevel.E3;
+      for (const q of a.questions) {
+        if (q.bucket === 'nokey') continue;
+        const subj = q.subject || 'Unclassified';
+        const theme = q.theme || q.topic || 'General';
+        if (q.bucket !== 'left') {
+          addTo(levels[levelOf(q.tags)], q, C, W);
+          if (q.tags.includes('T')) addTo(addons.T, q, C, W);
+          if (q.tags.includes('R')) addTo(addons.R, q, C, W);
+        }
+        subjects[subj] = subjects[subj] || { overall: emptyCounts(), perTest: {} };
+        addTo(subjects[subj].overall, q, C, W);
+        subjects[subj].perTest[a.testId] = subjects[subj].perTest[a.testId] || emptyCounts();
+        addTo(subjects[subj].perTest[a.testId], q, C, W);
+        if (['wrong', 'overconfident', 'lucky', 'unmarked'].includes(q.bucket)) {
+          const label = `${subj} › ${theme}`;
+          topics[label] = topics[label] || { label, subject: subj, theme, mistakes: 0, lucky: 0, tests: new Set() };
+          if (q.bucket === 'wrong' || q.bucket === 'overconfident') topics[label].mistakes++;
+          else topics[label].lucky++;
+          topics[label].tests.add(a.testId);
+        }
+      }
+      return {
+        testId: a.testId, name: a.name, date: a.date, series: a.series || '', lite: !!a.lite, score: a.score, total: a.total,
+        acc: pct(o.correct, o.attempted), attempted: o.attempted, e3Acc: e3 && e3.attempted ? pct(e3.correct, e3.attempted) : null,
+        overconfident: o.overconfident, lucky: o.lucky, unmarked: o.unmarked || 0, left: o.left,
+      };
+    });
+    const breakEven = round2(-W / (C - W));
+    const rules = {};
+    ['E3', 'E2', 'E1', 'E0'].forEach((l) => (rules[l] = attemptVerdict(levels[l], breakEven, C, W)));
+    const minTests = tests.length >= 2 ? 2 : 1;
+    const recurring = Object.values(topics)
+      .map((t) => ({ label: t.label, subject: t.subject, theme: t.theme, mistakes: t.mistakes, lucky: t.lucky, tests: t.tests.size }))
+      .filter((t) => t.tests >= minTests)
+      .sort((a, b) => b.tests - a.tests || b.mistakes - a.mistakes || b.lucky - a.lucky)
+      .slice(0, 12);
+    return { rows, levels, addons, subjects, recurring, rules, breakEven };
+  }
+
+  window.PrelimsPipelineCore = { normAnswer, chunkPages, mergeItems, levelOf, bucketOf, computeStats, attemptVerdict, aggregateProgress };
 
   // =====================================================================
   // GitHub vault (private repo, contents API)
@@ -412,20 +473,7 @@ DATA: ${JSON.stringify(compact)}`;
       if (missingKeys.length === n) throw new Error('No answers found in the solution PDF. Is it the right file?');
 
       // 2) Classify every question against your OMR
-      const questions = [];
-      for (let i = 0; i < n; i++) {
-        const tags = P.getExamTags(test.tags, i);
-        const resp = normAnswer(test.responses && test.responses[i]);
-        const s = sol_[i + 1] || {};
-        const tax = P.TAXONOMY[test.type] || P.TAXONOMY.GS;
-        const subject = tax[s.subject] ? s.subject : '';
-        const theme = subject && tax[subject].includes(s.theme) ? s.theme : '';
-        questions.push({
-          q: i + 1, response: resp, key: keys[i] || '', tags, trickRef: P.getTrickRef(test.tags, i) || '',
-          bucket: bucketOf(resp, keys[i] || '', tags, P.SURE_TAGS, P.UNSURE_TAGS),
-          subject, theme, topic: s.topic || '', explanation: s.explanation || '', question: s.stem || '', options: null,
-        });
-      }
+      const questions = buildQuestions(test, keys, sol_);
 
       // 3) Full question text + options, only for Mistake Book questions
       // Every question with a key, so E3 (sure & correct) questions can be reviewed in the Mistake Book too.
@@ -508,11 +556,64 @@ DATA: ${JSON.stringify(compact)}`;
     }
   }
 
+  /** One record per question. info[q] = { subject, theme, topic, explanation, stem } (from the solution PDF or your manual tagging). */
+  function buildQuestions(test, keys, info) {
+    const P = api();
+    const n = test.type === 'CSAT' ? 80 : 100;
+    const tax = P.TAXONOMY[test.type] || P.TAXONOMY.GS;
+    const questions = [];
+    for (let i = 0; i < n; i++) {
+      const tags = P.getExamTags(test.tags, i);
+      const resp = normAnswer(test.responses && test.responses[i]);
+      const s = info[i + 1] || {};
+      const subject = tax[s.subject] ? s.subject : '';
+      const theme = subject && tax[subject].includes(s.theme) ? s.theme : '';
+      questions.push({
+        q: i + 1, response: resp, key: keys[i] || '', tags, trickRef: P.getTrickRef(test.tags, i) || '',
+        bucket: bucketOf(resp, keys[i] || '', tags, P.SURE_TAGS, P.UNSURE_TAGS),
+        subject, theme, topic: s.topic || '', explanation: s.explanation || '', question: s.stem || '', options: null,
+      });
+    }
+    return questions;
+  }
+
+  /**
+   * "Lite" analysis from what this browser already has (OMR, manual key, manual subjects), with no PDFs or AI.
+   * Used by "Sync old tests" so Progress covers your full history. Re-running Analyse Test later replaces it.
+   */
+  function liteAnalysis(test) {
+    const P = api();
+    const n = test.type === 'CSAT' ? 80 : 100;
+    const keys = {};
+    const missingKeys = [];
+    for (let i = 0; i < n; i++) {
+      const k = normAnswer(test.keys && test.keys[i]);
+      if (k) keys[i] = k; else missingKeys.push(i + 1);
+    }
+    const info = {};
+    Object.entries(test.subjects || {}).forEach(([i, s]) => {
+      if (s) info[Number(i) + 1] = { subject: s.subject, theme: s.theme, topic: s.subtheme || '' };
+    });
+    const questions = buildQuestions(test, keys, info);
+    const scored = P.scoreTest(test.responses || {}, keys, test.type);
+    return {
+      version: 1, lite: true, testId: test.id, ...detailsOf(test), type: test.type,
+      generatedAt: new Date().toISOString(), model: 'none (synced from this browser)',
+      score: scored.score, total: scored.total,
+      files: { qp: `tests/${test.id}/qp.pdf`, solution: `tests/${test.id}/solution.pdf` },
+      omr: { responses: test.responses || {}, tags: test.tags || {} },
+      keyMismatches: [], missingKeys,
+      stats: computeStats(questions, P.SCORE_CORRECT, P.SCORE_WRONG),
+      summary: null,
+      questions,
+    };
+  }
+
   function indexEntry(a) {
     const o = a.stats.overall;
     return {
       testId: a.testId, name: a.name, date: a.date, type: a.type, series: a.series || '', testNo: a.testNo || '',
-      official: !!a.official, score: a.score, total: a.total,
+      official: !!a.official, lite: !!a.lite, score: a.score, total: a.total,
       counts: { wrong: o.wrong - o.overconfident, overconfident: o.overconfident, lucky: o.lucky, unmarked: o.unmarked, left: o.left },
       generatedAt: a.generatedAt,
     };
@@ -565,8 +666,8 @@ DATA: ${JSON.stringify(compact)}`;
           <div><div class="pp-kicker">${[a.series, a.testNo && `Test ${a.testNo}`, a.type, a.date, a.official && 'Official'].filter(Boolean).map(esc).join(' · ')}</div><h3>${esc(a.name)}</h3>
             ${a.syllabus ? `<div class="pp-muted">Syllabus: ${esc(a.syllabus)}</div>` : ''}${a.notes ? `<div class="pp-muted">Notes: ${esc(a.notes)}</div>` : ''}</div>
           <div class="pp-actions">
-            <button class="p-btn p-btn-ghost" data-pdf="${esc(a.files.qp)}">📄 QP</button>
-            <button class="p-btn p-btn-ghost" data-pdf="${esc(a.files.solution)}">🔑 Solution</button>
+            ${a.lite ? '<span class="pp-muted">Synced without PDFs</span>' : `<button class="p-btn p-btn-ghost" data-pdf="${esc(a.files.qp)}">📄 QP</button>
+            <button class="p-btn p-btn-ghost" data-pdf="${esc(a.files.solution)}">🔑 Solution</button>`}
             <button class="p-btn p-btn-primary" data-open-mb="${esc(a.testId)}">📕 Open in Mistake Book</button>
           </div>
         </div>
@@ -795,7 +896,7 @@ DATA: ${JSON.stringify(compact)}`;
   function drawMistakes(el, analyses) {
     const all = [];
     analyses.forEach((a) => a.questions.forEach((q) => {
-      if (BOOK_BUCKETS.includes(q.bucket)) all.push({ ...q, testId: a.testId, testName: a.name, testDate: a.date, subject: q.subject || 'Unclassified', theme: q.theme || q.topic || 'General' });
+      if (BOOK_BUCKETS.includes(q.bucket)) all.push({ ...q, testId: a.testId, testName: a.name, testDate: a.date, lite: !!a.lite, subject: q.subject || 'Unclassified', theme: q.theme || q.topic || 'General' });
     }));
     const inTest = all.filter((x) => !mb.test || x.testId === mb.test);
     // "All" = things to learn from; E3 + correct appears only under its own chip.
@@ -834,7 +935,7 @@ DATA: ${JSON.stringify(compact)}`;
       return `<article class="pp-mcard pp-tone-${toneOf(x.subject)}">
         <header><span class="pp-bucket pp-b-${x.bucket}" title="${esc(BUCKETS[x.bucket].hint)}">${BUCKETS[x.bucket].icon} ${BUCKETS[x.bucket].label}</span>
           <span class="pp-mq">Q${x.q}</span>${tagChips(x)}<span class="pp-mtest">${esc(x.testName)} · ${esc(x.testDate)}</span></header>
-        <div class="pp-mquestion">${esc(x.question || '(question text not found in the PDF)')}</div>
+        <div class="pp-mquestion">${esc(x.question || (x.lite ? '(Synced without PDFs: run 🧪 Analyse with the PDFs to add the question text)' : '(question text not found in the PDF)'))}</div>
         ${opts}
         <div class="pp-manswer">Your answer: <b class="${x.response && x.response !== x.key ? 'pp-neg' : ''}">${esc(x.response || '—')}</b> · Correct: <b class="pp-pos">${esc(x.key)}</b>${x.topic ? ` · <span class="pp-muted">${esc(x.topic)}</span>` : ''}</div>
         ${x.explanation ? `<details class="pp-mexp"><summary>Explanation</summary><p>${esc(x.explanation)}</p></details>` : ''}
@@ -887,6 +988,194 @@ DATA: ${JSON.stringify(compact)}`;
   }
 
   // =====================================================================
+  // Progress pane (cross-test dashboard, all from GitHub)
+  // =====================================================================
+  const prog = { type: 'GS' };
+  const TARGET_KEY = (type) => 'upsc_prelims_target_' + type;
+  const VERDICT = {
+    attempt: { icon: '✅', text: 'Attempt' },
+    borderline: { icon: '🤔', text: 'Borderline' },
+    skip: { icon: '⛔', text: 'Skip' },
+    'more-data': { icon: '⏳', text: 'Need more data' },
+  };
+
+  function getTarget(type) {
+    try { return parseFloat(localStorage.getItem(TARGET_KEY(type))) || null; } catch { return null; }
+  }
+
+  /** Simple inline SVG line chart of score per test with an optional target line. */
+  function scoreChart(rows, target, total) {
+    if (!rows.length) return '';
+    const W = 640, H = 220, L = 40, R = 14, T = 18, B = 34;
+    const vals = rows.map((r) => r.score).concat(target ? [target] : []);
+    const lo = Math.max(0, Math.floor((Math.min(...vals) - 10) / 10) * 10);
+    const hi = Math.min(total, Math.ceil((Math.max(...vals) + 10) / 10) * 10);
+    const x = (i) => (rows.length === 1 ? (L + W - R) / 2 : L + (i * (W - L - R)) / (rows.length - 1));
+    const y = (v) => T + ((hi - v) * (H - T - B)) / Math.max(1, hi - lo);
+    const grid = [0, 0.25, 0.5, 0.75, 1].map((f) => {
+      const v = Math.round(lo + f * (hi - lo));
+      return `<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" class="pp-grid"/><text x="${L - 6}" y="${y(v) + 4}" text-anchor="end" class="pp-axis">${v}</text>`;
+    }).join('');
+    const path = rows.map((r, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(r.score).toFixed(1)}`).join(' ');
+    const pts = rows.map((r, i) => `<circle cx="${x(i)}" cy="${y(r.score)}" r="4" class="pp-pt"><title>${esc(r.name)} · ${esc(r.date)}: ${r.score}</title></circle>
+      <text x="${x(i)}" y="${y(r.score) - 9}" text-anchor="middle" class="pp-val">${Math.round(r.score)}</text>
+      <text x="${x(i)}" y="${H - 12}" text-anchor="middle" class="pp-axis">${esc(String(r.date).slice(5))}</text>`).join('');
+    const tgt = target ? `<line x1="${L}" x2="${W - R}" y1="${y(target)}" y2="${y(target)}" class="pp-target"/><text x="${L + 4}" y="${y(target) - 5}" text-anchor="start" class="pp-target-lbl">Target ${target}</text>` : '';
+    return `<svg viewBox="0 0 ${W} ${H}" class="pp-chart" role="img" aria-label="Score per test">${grid}${tgt}<path d="${path}" class="pp-line"/>${pts}</svg>`;
+  }
+
+  async function renderProgressPane(force) {
+    const el = $id('pane-progress');
+    if (!el) return;
+    el.innerHTML = '<div class="pp-muted" style="padding:16px;">Loading your tests from GitHub…</div>';
+    try {
+      const index = await loadIndex(force);
+      if (force) cache.clear();
+      const analyses = (await Promise.all(index.map((x) => loadAnalysis(x.testId).catch(() => null)))).filter(Boolean);
+      drawProgress(el, analyses, index);
+    } catch (e) {
+      el.innerHTML = `<div class="pp-card pp-warn" style="margin:16px;">⛔ ${esc(e.message)}</div>`;
+    }
+  }
+
+  /** Local tests with an answer key that aren't in GitHub yet. */
+  function unsyncedTests(index) {
+    const P = api();
+    const inVault = new Set(index.map((x) => x.testId));
+    const deleted = P.pGetDeleted();
+    return P.pGetTests().filter((t) => !deleted.includes(t.id) && !inVault.has(t.id) && Object.keys(t.keys || {}).length);
+  }
+
+  async function syncOldTests(btn) {
+    const status = $id('pp-sync-status');
+    btn.disabled = true;
+    try {
+      const index = await loadIndex(true);
+      const todo = unsyncedTests(index);
+      for (let i = 0; i < todo.length; i++) {
+        status.textContent = `Saving ${i + 1}/${todo.length}: ${todo[i].name}…`;
+        const a = liteAnalysis(todo[i]);
+        await vaultPut(`tests/${a.testId}/analysis.json`, textToB64(JSON.stringify(a, null, 1)), `${a.testId}: synced from browser`);
+        index.push(indexEntry(a));
+        cache.set(a.testId, a);
+      }
+      if (todo.length) await vaultPut('index.json', textToB64(JSON.stringify(index, null, 1)), `index: synced ${todo.length} old tests`);
+      indexCache = index;
+      status.textContent = `✅ Synced ${todo.length} test${todo.length === 1 ? '' : 's'}.`;
+      renderProgressPane(false);
+    } catch (e) {
+      status.textContent = '⛔ ' + e.message;
+      btn.disabled = false;
+    }
+  }
+
+  function drawProgress(el, allAnalyses, index) {
+    const P = api();
+    const C = P.SCORE_CORRECT, W = P.SCORE_WRONG;
+    const analyses = allAnalyses.filter((a) => a.type === prog.type);
+    const agg = aggregateProgress(analyses, C, W);
+    const rows = agg.rows;
+    const total = prog.type === 'CSAT' ? 160 : 200;
+    const target = getTarget(prog.type);
+    const unsynced = unsyncedTests(index);
+    const last = (k) => rows.slice(-k);
+    const avg = (list) => (list.length ? round2(list.reduce((s, r) => s + r.score, 0) / list.length) : null);
+    const recent = avg(last(3));
+    const before = avg(rows.slice(-6, -3));
+    const delta = recent != null && before != null ? round2(recent - before) : null;
+    const best = rows.length ? rows.reduce((m, r) => (r.score > m.score ? r : m)) : null;
+    const lite = rows.filter((r) => r.lite).length;
+
+    const ruleCard = (l, label) => {
+      const r = agg.rules[l];
+      if (!r.attempted) return `<div class="pp-rule"><b>${label}</b><span class="pp-muted">No attempts yet</span></div>`;
+      if (l === 'E3') {
+        return `<div class="pp-rule pp-rule-e3"><b>${label}</b><div class="pp-rule-big">${r.acc}%</div>
+          <span>right across ${r.attempted} answers. ${agg.levels.E3.wrong ? `${agg.levels.E3.wrong} overconfident errors cost ${round2(agg.levels.E3.wrong * (C - W))} marks.` : 'No overconfident errors.'}</span></div>`;
+      }
+      const v = VERDICT[r.verdict];
+      return `<div class="pp-rule pp-v-${r.verdict}"><b>${label}</b><div class="pp-rule-big">${v.icon} ${v.text}</div>
+        <span>${r.acc}% right over ${r.attempted} attempts · ${r.perAttempt >= 0 ? '+' : ''}${r.perAttempt} marks per attempt</span></div>`;
+    };
+
+    const subjNames = Object.keys(agg.subjects).sort((a, b) => agg.subjects[b].overall.total - agg.subjects[a].overall.total);
+    const cols = rows.slice(-8);
+    const heatCell = (c) => {
+      if (!c || !c.attempted) return '<td class="pp-heat pp-heat-na">–</td>';
+      const p = pct(c.correct, c.attempted);
+      const lvl = p >= 80 ? 4 : p >= 65 ? 3 : p >= 50 ? 2 : p >= 35 ? 1 : 0;
+      return `<td class="pp-heat pp-heat-${lvl}" title="${c.correct}/${c.attempted} correct">${p}%</td>`;
+    };
+    const trendOf = (s) => {
+      const seq = cols.map((r) => agg.subjects[s].perTest[r.testId]).filter((c) => c && c.attempted).map((c) => c.correct / c.attempted);
+      if (seq.length < 3) return '';
+      const half = Math.floor(seq.length / 2);
+      const a = seq.slice(0, half).reduce((x, y) => x + y, 0) / half;
+      const b = seq.slice(-half).reduce((x, y) => x + y, 0) / half;
+      return b - a > 0.05 ? '<span class="pp-pos">▲</span>' : a - b > 0.05 ? '<span class="pp-neg">▼</span>' : '<span class="pp-muted">▬</span>';
+    };
+
+    el.innerHTML = `
+      <div class="pp-hero pp-hero-prog">
+        <div class="pp-hero-icon">📈</div>
+        <div><h3>Progress</h3><p>Every test you've analysed, in one place: scores, what to attempt, subjects, and topics that keep costing you marks.</p></div>
+        <button class="p-btn p-btn-ghost" id="pp-prog-refresh">↻ Refresh</button>
+      </div>
+      <div class="pp-toolbar">
+        <div class="pp-chip-row">
+          ${['GS', 'CSAT'].map((t) => `<button class="pp-chip ${prog.type === t ? 'active' : ''}" data-prog-type="${t}">${t}</button>`).join('')}
+        </div>
+        <label class="pp-target-in">🎯 Target score <input id="pp-target" type="number" min="0" max="${total}" step="1" class="p-input" value="${target ?? ''}" placeholder="e.g. 110" /></label>
+      </div>
+      ${unsynced.length ? `<div class="pp-card pp-sync"><b>⬆️ ${unsynced.length} older test${unsynced.length === 1 ? '' : 's'} in this browser ${unsynced.length === 1 ? 'is' : 'are'} not in GitHub yet.</b>
+        <span class="pp-muted">Sync copies your answers, key, tags and subjects so Progress covers your full history. No PDFs or AI needed.</span>
+        <div><button class="p-btn p-btn-primary" id="pp-sync">Sync old tests</button> <span id="pp-sync-status" class="pp-muted"></span></div></div>` : ''}
+      ${!rows.length ? `<div class="pp-card">No ${prog.type} tests in GitHub yet. Analyse a test${unsynced.length ? ' or sync your old ones above' : ''} to see progress.</div>` : `
+      <div class="pp-stats">
+        <div class="pp-stat pp-stat-main"><b>${rows[rows.length - 1].score}</b><span>latest / ${total}</span></div>
+        <div class="pp-stat"><b>${recent ?? '–'}</b><span>average of last 3</span></div>
+        <div class="pp-stat"><b class="${delta == null ? '' : delta >= 0 ? 'pp-pos' : 'pp-neg'}">${delta == null ? '–' : (delta >= 0 ? '+' : '') + delta}</b><span>vs the 3 before</span></div>
+        <div class="pp-stat"><b>${best ? best.score : '–'}</b><span>best${best ? ' · ' + esc(best.name) : ''}</span></div>
+        <div class="pp-stat"><b>${rows.length}</b><span>tests${lite ? ` (${lite} synced without PDFs)` : ''}</span></div>
+        ${target ? `<div class="pp-stat"><b class="${(recent ?? 0) >= target ? 'pp-pos' : 'pp-neg'}">${recent != null ? round2(recent - target) : '–'}</b><span>last-3 average vs target</span></div>` : ''}
+      </div>
+      <div class="pp-card"><b>Score per test</b>${scoreChart(rows, target, total)}</div>
+      <div class="pp-card"><b>Your attempt rule</b> <span class="pp-muted">From all ${prog.type} tests. A guess pays off above ${Math.round(agg.breakEven * 100)}% accuracy.</span>
+        <div class="pp-rules">${ruleCard('E3', 'E3 · Sure')}${ruleCard('E2', 'E2 · 50:50')}${ruleCard('E1', 'E1 · 1 of 3')}${ruleCard('E0', 'E0 · Pure guess')}</div>
+        <div class="pp-muted" style="margin-top:6px;">
+          ${agg.addons.T.attempted ? `T (trick): ${pct(agg.addons.T.correct, agg.addons.T.attempted)}% right over ${agg.addons.T.attempted}, net ${agg.addons.T.net}. ` : ''}
+          ${agg.addons.R.attempted ? `R (revised answer): ${pct(agg.addons.R.correct, agg.addons.R.attempted)}% right over ${agg.addons.R.attempted}, net ${agg.addons.R.net}${agg.addons.R.net < 0 ? ', so trust your first answer more' : ''}.` : ''}
+        </div></div>
+      <div class="pp-card"><b>Subjects over your last ${cols.length} test${cols.length === 1 ? '' : 's'}</b> <span class="pp-muted">accuracy on attempted questions</span>
+        <div class="pp-table-wrap"><table class="pp-table pp-heat-table">
+          <tr><th>Subject</th>${cols.map((r) => `<th title="${esc(r.name)}">${esc(String(r.date).slice(5))}</th>`).join('')}<th>Overall</th><th>Net</th><th></th></tr>
+          ${subjNames.map((s) => {
+            const o = agg.subjects[s].overall;
+            return `<tr class="pp-tone-${toneOf(s)}"><td><span class="pp-dot"></span>${esc(s)}</td>${cols.map((r) => heatCell(agg.subjects[s].perTest[r.testId])).join('')}
+              ${heatCell(o)}<td class="${o.net >= 0 ? 'pp-pos' : 'pp-neg'}">${o.net}</td><td>${trendOf(s)}</td></tr>`;
+          }).join('')}
+        </table></div></div>
+      ${agg.recurring.length ? `<div class="pp-card"><b>${rows.length >= 2 ? 'Topics that keep costing you' : 'Weak topics'}</b> <span class="pp-muted">${rows.length >= 2 ? 'mistakes in 2+ tests' : 'from your only test so far'} · tap to open in the Mistake Book</span>
+        <div class="pp-weak">${agg.recurring.map((t) => `<button class="pp-weak-item" data-mb-subject="${esc(t.subject)}" data-mb-theme="${esc(t.theme)}">${esc(t.label)} <em>${t.mistakes ? `❌${t.mistakes}` : ''} ${t.lucky ? `🍀${t.lucky}` : ''} · ${t.tests} test${t.tests === 1 ? '' : 's'}</em></button>`).join('')}</div></div>` : ''}
+      <div class="pp-card"><b>Test by test</b>
+        <div class="pp-table-wrap"><table class="pp-table">
+          <tr><th>Date</th><th>Test</th><th>Score</th><th>Accuracy</th><th>E3 right</th><th>⚠️</th><th>🍀</th><th>❔</th><th>⬜</th><th></th></tr>
+          ${rows.slice().reverse().map((r) => `<tr><td>${esc(r.date)}</td><td>${esc(r.series ? r.series + ' · ' : '')}${esc(r.name)}${r.lite ? ' <span class="pp-muted" title="Synced without PDFs: re-run Analyse Test with the PDFs to add question text">(synced)</span>' : ''}</td>
+            <td><b>${r.score}</b></td><td>${r.acc}%</td><td>${r.e3Acc == null ? '–' : r.e3Acc + '%'}</td><td>${r.overconfident || ''}</td><td>${r.lucky || ''}</td><td>${r.unmarked || ''}</td><td>${r.left || ''}</td>
+            <td><button class="pp-link" data-open-mb="${esc(r.testId)}">Mistakes →</button></td></tr>`).join('')}
+        </table></div></div>`}`;
+
+    $id('pp-prog-refresh').addEventListener('click', () => renderProgressPane(true));
+    el.querySelectorAll('[data-prog-type]').forEach((b) => b.addEventListener('click', () => { prog.type = b.dataset.progType; drawProgress(el, allAnalyses, index); }));
+    $id('pp-target').addEventListener('change', (e) => {
+      try { if (e.target.value) localStorage.setItem(TARGET_KEY(prog.type), e.target.value); else localStorage.removeItem(TARGET_KEY(prog.type)); } catch { /* storage blocked */ }
+      drawProgress(el, allAnalyses, index);
+    });
+    const sync = $id('pp-sync');
+    if (sync) sync.addEventListener('click', () => syncOldTests(sync));
+  }
+
+  // =====================================================================
   // Wiring
   // =====================================================================
   function showPane(name) {
@@ -898,12 +1187,30 @@ DATA: ${JSON.stringify(compact)}`;
     if (!api()) { console.warn('PrelimsAPI missing: prelims-pipeline.js loaded before index.html main script?'); return; }
     document.querySelectorAll('.prelims-sub-btn[data-pane="analyse"]').forEach((b) => b.addEventListener('click', renderAnalysePane));
     document.querySelectorAll('.prelims-sub-btn[data-pane="mistakes"]').forEach((b) => b.addEventListener('click', () => renderMistakePane(false)));
+    document.querySelectorAll('.prelims-sub-btn[data-pane="progress"]').forEach((b) => b.addEventListener('click', () => renderProgressPane(false)));
+
+    // "⋯ More" toggles the row of less-used tabs; it stays highlighted while one of them is open.
+    const moreBtn = $id('prelims-more-btn');
+    const moreRow = $id('prelims-more-row');
+    if (moreBtn && moreRow) {
+      moreBtn.addEventListener('click', () => {
+        moreRow.hidden = !moreRow.hidden;
+        moreBtn.setAttribute('aria-expanded', String(!moreRow.hidden));
+      });
+      document.querySelectorAll('.prelims-sub-btn').forEach((b) => b.addEventListener('click', () => {
+        const inMore = !!b.closest('#prelims-more-row');
+        moreBtn.classList.toggle('active', inMore);
+        if (inMore) moreRow.hidden = false;
+      }));
+    }
     // Buttons inside rendered reports (delegated: reports are re-rendered often).
     document.addEventListener('click', async (e) => {
       const pdf = e.target.closest('[data-pdf]');
       if (pdf) { openVaultPdf(pdf.dataset.pdf); return; }
       const open = e.target.closest('[data-open-mb]');
       if (open) { mb.test = open.dataset.openMb; mb.bucket = ''; mb.subject = ''; mb.theme = ''; showPane('mistakes'); return; }
+      const topic = e.target.closest('[data-mb-subject]');
+      if (topic) { Object.assign(mb, { test: '', bucket: '', subject: topic.dataset.mbSubject, theme: topic.dataset.mbTheme || '' }); showPane('mistakes'); return; }
       const past = e.target.closest('[data-past]');
       if (past) {
         try { renderReport($id('pp-report'), await loadAnalysis(past.dataset.past)); $id('pp-report').scrollIntoView({ behavior: 'smooth' }); }

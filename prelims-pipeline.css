@@ -1,6 +1,16 @@
-/* Analyse Test + Mistake Book (prelims-pipeline.js). Uses index.html theme variables, so dark mode follows. */
+/* Analyse + Mistake Book + Progress (prelims-pipeline.js). Uses index.html theme variables, so dark mode follows. */
 
-#pane-analyse, #pane-mistakes { padding: 16px; }
+#pane-analyse, #pane-mistakes, #pane-progress { padding: 16px; }
+
+/* Prelims nav: "⋯ More" button and its row of less-used tabs */
+.prelims-more-btn {
+  padding: 6px 14px; border-radius: 20px; border: 1px dashed var(--border-strong); background: none;
+  cursor: pointer; font-size: 13px; color: var(--text-soft);
+}
+.prelims-more-btn.active { border-style: solid; border-color: var(--primary); color: var(--primary); }
+.prelims-more-row { display: flex; flex-wrap: wrap; gap: 6px; flex-basis: 100%; order: 10; padding-top: 4px; }
+.prelims-more-row[hidden] { display: none; }
+.prelims-more-row .prelims-sub-btn { font-size: 12px; padding: 4px 12px; }
 
 .pp-muted { color: var(--text-muted); font-size: 12px; }
 .pp-pos { color: var(--good); font-weight: 700; }
@@ -142,6 +152,40 @@
 .pp-manswer { font-size: 12px; }
 .pp-mexp summary { cursor: pointer; font-weight: 600; font-size: 12px; color: var(--primary); }
 .pp-mexp p { margin: 6px 0 0; white-space: pre-wrap; line-height: 1.45; }
+
+/* Progress */
+.pp-hero-prog { background: linear-gradient(135deg, #0f766e, #0284c7 55%, #6366f1); }
+.pp-toolbar { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+.pp-target-in { display: flex; align-items: center; gap: 6px; font-size: 13px; }
+.pp-target-in .p-input { width: 90px; }
+.pp-sync { display: flex; flex-direction: column; gap: 6px; border: 2px dashed var(--primary); }
+.pp-chart { width: 100%; height: auto; margin-top: 6px; }
+.pp-chart .pp-grid { stroke: var(--border); stroke-width: 1; }
+.pp-chart .pp-axis { fill: var(--text-muted); font-size: 11px; }
+.pp-chart .pp-line { fill: none; stroke: var(--primary); stroke-width: 2.5; }
+.pp-chart .pp-pt { fill: var(--primary); }
+.pp-chart .pp-val { fill: var(--text); font-size: 11px; font-weight: 700; }
+.pp-chart .pp-target { stroke: var(--good); stroke-width: 1.5; stroke-dasharray: 6 4; }
+.pp-chart .pp-target-lbl { fill: var(--good); font-size: 11px; font-weight: 700; }
+.pp-rules { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 8px; margin-top: 8px; }
+.pp-rule { border-radius: 12px; padding: 10px 12px; background: var(--section-bg); border: 1px solid var(--border); font-size: 12px; display: flex; flex-direction: column; gap: 3px; }
+.pp-rule-big { font-size: 17px; font-weight: 800; }
+.pp-v-attempt { border-left: 4px solid #22c55e; }
+.pp-v-borderline { border-left: 4px solid #f59e0b; }
+.pp-v-skip { border-left: 4px solid #ef4444; }
+.pp-v-more-data { border-left: 4px solid #94a3b8; }
+.pp-rule-e3 { border-left: 4px solid #6366f1; }
+.pp-table-wrap { overflow-x: auto; }
+.pp-heat { text-align: center; font-weight: 600; font-size: 12px; border-radius: 4px; }
+.pp-heat-0 { background: rgba(239,68,68,.22); }
+.pp-heat-1 { background: rgba(249,115,22,.2); }
+.pp-heat-2 { background: rgba(245,158,11,.2); }
+.pp-heat-3 { background: rgba(34,197,94,.18); }
+.pp-heat-4 { background: rgba(22,163,74,.32); }
+.pp-heat-na { color: var(--text-muted); }
+button.pp-weak-item { border: none; cursor: pointer; color: var(--text); }
+button.pp-weak-item:hover { outline: 2px solid var(--danger); }
+.pp-link { background: none; border: none; color: var(--primary); cursor: pointer; font-size: 12px; font-weight: 600; padding: 0; }
 
 @media (max-width: 760px) {
   .pp-files, .pp-ai-grid { grid-template-columns: 1fr; }

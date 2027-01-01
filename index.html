@@ -1236,18 +1236,23 @@
   <!-- ===== PRELIMS SECTION ===== -->
   <section class="view" id="view-prelims">
     <nav class="prelims-sub-nav">
-      <button class="prelims-sub-btn active" data-pane="omr">📝 OMR Entry</button>
-      <button class="prelims-sub-btn" data-pane="answerkey">🔑 Answer Key</button>
-      <button class="prelims-sub-btn" data-pane="phistory">📋 History</button>
-      <button class="prelims-sub-btn" data-pane="analytics">📊 Analytics</button>
-      <button class="prelims-sub-btn" data-pane="review">🔍 Review</button>
-      <button class="prelims-sub-btn" data-pane="papers">📄 Papers</button>
-      <button class="prelims-sub-btn" data-pane="suggestions">💡 Suggestions</button>
-      <button class="prelims-sub-btn" data-pane="workitems">✅ Work Items</button>
-      <button class="prelims-sub-btn" data-pane="resources">📚 Resources</button>
-      <!-- Built by prelims-pipeline.js; data lives in the private GitHub vault repo. -->
-      <button class="prelims-sub-btn pp-nav" data-pane="analyse">🧪 Analyse Test</button>
+      <!-- Main loop: Log → Analyse → Mistake Book → Progress. The last three are built by prelims-pipeline.js (data in the GitHub vault). -->
+      <button class="prelims-sub-btn active" data-pane="omr">📝 Log Test</button>
+      <button class="prelims-sub-btn pp-nav" data-pane="analyse">🧪 Analyse</button>
       <button class="prelims-sub-btn pp-nav" data-pane="mistakes">📕 Mistake Book</button>
+      <button class="prelims-sub-btn pp-nav" data-pane="progress">📈 Progress</button>
+      <!-- Not a .prelims-sub-btn (that class switches panes); toggles the row below. -->
+      <button type="button" class="prelims-more-btn" id="prelims-more-btn" aria-expanded="false">⋯ More ▾</button>
+      <div class="prelims-more-row" id="prelims-more-row" hidden>
+        <button class="prelims-sub-btn" data-pane="answerkey">🔑 Answer Key</button>
+        <button class="prelims-sub-btn" data-pane="phistory">📋 History</button>
+        <button class="prelims-sub-btn" data-pane="analytics">📊 Analytics</button>
+        <button class="prelims-sub-btn" data-pane="workitems">✅ Work Items</button>
+        <button class="prelims-sub-btn" data-pane="resources">📚 Resources</button>
+        <button class="prelims-sub-btn" data-pane="review">🔍 Review</button>
+        <button class="prelims-sub-btn" data-pane="papers">📄 Papers</button>
+        <button class="prelims-sub-btn" data-pane="suggestions">💡 Suggestions</button>
+      </div>
       <div style="margin-left:auto;display:flex;align-items:center;gap:6px;padding:4px 0;">
         <select id="p-provider-sel" class="p-select" style="font-size:11px;" title="LLM Provider">
           <option value="groq">Groq</option>
@@ -1276,6 +1281,22 @@
           <div style="grid-column:1/-1;">
             <div class="p-label">Test Name</div>
             <input type="text" id="p-name" class="p-input" placeholder="e.g. Vision IAS Mock 3" />
+          </div>
+          <div>
+            <div class="p-label">Test series / institute</div>
+            <input type="text" id="p-series" class="p-input" placeholder="e.g. Vision IAS, Forum" />
+          </div>
+          <div>
+            <div class="p-label">Test number</div>
+            <input type="text" id="p-testno" class="p-input" placeholder="e.g. 7 or FLT-3" />
+          </div>
+          <div style="grid-column:1/-1;">
+            <div class="p-label">Syllabus / portion</div>
+            <input type="text" id="p-syllabus" class="p-input" placeholder="e.g. Polity full + Modern History" />
+          </div>
+          <div style="grid-column:1/-1;">
+            <div class="p-label">Notes (optional)</div>
+            <input type="text" id="p-notes" class="p-input" placeholder="Time taken, how it felt…" />
           </div>
           <div style="grid-column:1/-1;display:flex;align-items:center;gap:8px;margin-top:2px;">
             <input type="checkbox" id="p-official" style="width:16px;height:16px;cursor:pointer;" />
@@ -1484,6 +1505,7 @@
     <!-- ANALYSE TEST + MISTAKE BOOK (rendered by prelims-pipeline.js) -->
     <div class="prelims-pane" id="pane-analyse"></div>
     <div class="prelims-pane" id="pane-mistakes"></div>
+    <div class="prelims-pane" id="pane-progress"></div>
 
     <!-- SUGGESTIONS -->
     <div class="prelims-pane" id="pane-suggestions">
@@ -6821,8 +6843,11 @@ function saveOMR() {
     alert('Please fill in at least some answers before saving.'); return;
   }
   const id = pGenId(type);
+  const val = (elId) => (document.getElementById(elId)?.value || '').trim();
   const testObj = {
     id, type, date, name, official,
+    // Test details (also editable later in 🧪 Analyse)
+    series: val('p-series'), testNo: val('p-testno'), syllabus: val('p-syllabus'), detailNotes: val('p-notes'),
     responses: { ...omrData.responses },
     tags: { ...omrData.tags },
     savedAt: Date.now(),
@@ -6836,12 +6861,13 @@ function saveOMR() {
   // Reset UI
   document.getElementById('p-omr-container').style.display = 'none';
   document.getElementById('p-name').value = '';
+  ['p-series', 'p-testno', 'p-syllabus', 'p-notes'].forEach(elId => { const el = document.getElementById(elId); if (el) el.value = ''; });
   document.getElementById('p-date').value = new Date().toISOString().slice(0,10);
   checkForDraft();
   const msg = document.getElementById('p-save-msg');
-  msg.textContent = `✅ Test "${id}" saved! Go to Answer Key tab to enter the key.`;
+  msg.textContent = `✅ Test "${id}" saved! Next: 🧪 Analyse → upload the question paper and solution PDFs.`;
   msg.style.display = '';
-  setTimeout(() => msg.style.display = 'none', 4000);
+  setTimeout(() => msg.style.display = 'none', 6000);
 }
 
 function loadAKSheet() {
