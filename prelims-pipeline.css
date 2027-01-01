@@ -385,3 +385,35 @@ button.pp-weak-item:hover { outline: 2px solid var(--danger); }
 .pp-qlist-wrap[data-f="unmarked"] .pp-qrow:not([data-bucket="unmarked"]),
 .pp-qlist-wrap[data-f="left"] .pp-qrow:not([data-bucket="left"]),
 .pp-qlist-wrap[data-f="solid"] .pp-qrow:not([data-bucket="solid"]) { display: none; }
+
+/* Question Book + Mistake Book: card actions, editor, sources, notes */
+#pane-qbook { padding: 16px; }
+.pp-hero-qb { background: linear-gradient(135deg, #1d4ed8 0%, #4f46e5 55%, #0891b2 100%); }
+.pp-card-actions { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 6px; border-top: 1px dashed var(--border); }
+.pp-act { font-size: 12px; font-weight: 600; padding: 5px 10px; border-radius: 8px; border: 1px solid var(--border-strong); background: var(--card); color: var(--text-soft); cursor: pointer; }
+.pp-act:hover { border-color: var(--primary); color: var(--primary); background: var(--primary-soft); }
+.pp-act-add { border-color: #be123c; color: #be123c; }
+.pp-act-add:hover { background: rgba(190, 18, 60, .08); color: #be123c; border-color: #be123c; }
+.pp-inbook { font-size: 11px; font-weight: 700; color: #be123c; background: rgba(190, 18, 60, .1); padding: 2px 8px; border-radius: 10px; }
+.pp-edited { font-size: 11px; color: var(--text-muted); }
+.pp-editing .pp-qview, .pp-editing .pp-card-actions { display: none; }
+.pp-editor, .pp-ref-form { display: flex; flex-direction: column; gap: 8px; background: var(--section-bg); border: 1px solid var(--border); border-radius: 12px; padding: 12px; }
+.pp-editor label, .pp-ref-form label { display: flex; flex-direction: column; gap: 3px; font-size: 11px; font-weight: 700; color: var(--text-muted); }
+.pp-editor textarea, .pp-editor input, .pp-editor select, .pp-ref-form input, .pp-ref-form select { font-size: 13px; font-weight: 400; color: var(--text); padding: 7px 9px; width: 100%; }
+.pp-ed-title { font-weight: 700; font-size: 13px; }
+.pp-ed-opts { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.pp-ed-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 6px; }
+.pp-ed-row .pp-wide { grid-column: span 2; }
+.pp-ed-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.pp-ed-actions .p-btn { padding: 6px 14px; }
+.pp-note, .pp-refs { border-radius: 10px; padding: 8px 10px; font-size: 13px; }
+.pp-note { background: rgba(250, 204, 21, .14); border-left: 4px solid #eab308; }
+.pp-note b, .pp-refs > b { display: block; font-size: 12px; margin-bottom: 2px; }
+.pp-note p { margin: 0; white-space: pre-wrap; }
+.pp-refs { background: rgba(99, 102, 241, .08); border-left: 4px solid #6366f1; display: flex; flex-direction: column; gap: 4px; }
+.pp-ref { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.pp-ref-type { font-size: 11px; font-weight: 700; background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 1px 7px; }
+.pp-ref-text { flex: 1; min-width: 120px; }
+.pp-ref a { font-size: 12px; font-weight: 600; }
+.pp-ref-del { background: none; border: none; color: var(--text-muted); font-size: 16px; cursor: pointer; padding: 0 4px; }
+.pp-ref-del:hover { color: var(--danger); }

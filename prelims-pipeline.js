@@ -1489,10 +1489,42 @@ DATA: ${JSON.stringify(compact)}`;
     return cache.get(testId);
   }
 
-  async function renderMistakePane(force) {
-    const el = $id('pane-mistakes');
+  // =====================================================================
+  // Two books: 🗂️ Question Book (every question of every analysed test) and 📕 Mistake Book (the ones you keep).
+  // A question is in the Mistake Book automatically if it was wrong / overconfident / lucky / unmarked / left;
+  // you can move any question either way. Your choice, edits, notes and sources are saved per question in
+  // mistake-progress.json (GitHub) as: { book: 'mistake'|'question', edits: {...}, note, refs: [{type,text,url}] }.
+  // =====================================================================
+  const REF_TYPES = {
+    notebook: '📓 My notebook', lecture: '🎥 Lecture / video', book: '📘 Book', web: '🌐 Website', pyq: '📝 PYQ', other: '➕ Other',
+  };
+  const EDIT_FIELDS = ['question', 'explanation', 'lacked', 'fix', 'subject', 'theme', 'topic'];
+
+  /** Default: everything except "sure & correct" belongs in the Mistake Book; your override wins. */
+  function inMistakeBook(x) {
+    const b = itemOf(x).book;
+    if (b === 'mistake') return true;
+    if (b === 'question') return false;
+    return x.bucket !== 'solid';
+  }
+
+  /** Item as shown: the analysis record with your edits applied on top. */
+  function viewItem(q, a) {
+    const base = { ...q, testId: a.testId, testName: a.name, testDate: a.date, testType: a.type, lite: !!a.lite };
+    const it = (mprog && mprog.items[`${a.testId}#${q.q}`]) || {};
+    const ed = it.edits || {};
+    EDIT_FIELDS.forEach((f) => { if (ed[f] !== undefined && ed[f] !== '') base[f] = ed[f]; });
+    if (ed.options) base.options = { ...(q.options || {}), ...ed.options };
+    base.subject = base.subject || 'Unclassified';
+    base.theme = base.theme || base.topic || 'General';
+    base.edited = Object.keys(ed).length > 0;
+    return base;
+  }
+
+  async function renderBook(mode, force) {
+    const el = $id(mode === 'mistake' ? 'pane-mistakes' : 'pane-qbook');
     if (!el) return;
-    el.innerHTML = '<div class="pp-muted" style="padding:16px;">Loading your Mistake Book from GitHub…</div>';
+    el.innerHTML = `<div class="pp-muted" style="padding:16px;">Loading your ${mode === 'mistake' ? 'Mistake' : 'Question'} Book from GitHub…</div>`;
     try {
       const index = await loadIndex(force);
       if (force) cache.clear();
@@ -1500,11 +1532,12 @@ DATA: ${JSON.stringify(compact)}`;
         Promise.all(index.map((x) => loadAnalysis(x.testId).catch(() => null))).then((l) => l.filter(Boolean)),
         loadMprog(force && !mprogDirty),
       ]);
-      drawMistakes(el, analyses);
+      drawBook(el, analyses, mode);
     } catch (e) {
       el.innerHTML = `<div class="pp-card pp-warn" style="margin:16px;">⛔ ${esc(e.message)}</div>`;
     }
   }
+  const renderMistakePane = (force) => renderBook('mistake', force);
 
   function chipRow(label, key, options, current) {
     if (!options.length) return '';
@@ -1569,10 +1602,11 @@ DATA: ${JSON.stringify(compact)}`;
   });
 
   /** All Mistake Book items (including E3 + correct) across analyses. */
+  /** Every question that has an answer key, across all analysed tests, with your edits applied. */
   function bookItems(analyses) {
     const all = [];
     analyses.forEach((a) => a.questions.forEach((q) => {
-      if (BOOK_BUCKETS.includes(q.bucket) && q.key) all.push({ ...q, testId: a.testId, testName: a.name, testDate: a.date, lite: !!a.lite, subject: q.subject || 'Unclassified', theme: q.theme || q.topic || 'General' });
+      if (BOOK_BUCKETS.includes(q.bucket) && q.key) all.push(viewItem(q, a));
     }));
     return all;
   }
@@ -1580,7 +1614,7 @@ DATA: ${JSON.stringify(compact)}`;
 
   function updateDueBadge(all) {
     const today = todayStr();
-    const due = all.filter((x) => revisable(x) && isDue(itemOf(x), today)).length;
+    const due = all.filter((x) => inMistakeBook(x) && isDue(itemOf(x), today)).length;
     document.querySelectorAll('.prelims-sub-btn[data-pane="mistakes"]').forEach((b) => {
       b.innerHTML = `📕 Mistake Book${due ? ` <span class="pp-badge">${due}</span>` : ''}`;
     });
@@ -1657,10 +1691,67 @@ DATA: ${JSON.stringify(compact)}`;
   const REV_FILTERS = { due: 'Due today', new: 'Not revised yet', learning: 'In progress', mastered: 'Mastered 🏆' };
   const TAG_FILTERS = { E3: 'E3 · Sure', E2: 'E2 · 50:50', E1: 'E1 · 1 of 3', E0: 'E0 · Pure guess', untagged: 'No tag', T: 'Used a trick (T)', R: 'Revised answer (R)' };
   const SORTS = { subject: 'Group by subject', test: 'By test, question order', newest: 'Newest test first' };
+  /** Filter state per book (so each book remembers its own filters). */
+  const qb = { test: '', bucket: '', subject: '', theme: '', tag: '', reason: '', rev: '', inbook: '', sort: 'subject', q: '' };
+  const bookState = (mode) => (mode === 'mistake' ? mb : qb);
 
-  function drawMistakes(el, analyses) {
-    const all = bookItems(analyses);
-    updateDueBadge(all);
+  /** Sources ("what to refer") and your own note, shown on every card. */
+  function refsBlock(x) {
+    const it = itemOf(x);
+    const refs = it.refs || [];
+    const note = it.note ? `<div class="pp-note"><b>🗒️ My note</b><p>${esc(it.note)}</p></div>` : '';
+    const list = refs.length ? `<div class="pp-refs"><b>📚 Refer to</b>${refs.map((r, i) => `
+        <div class="pp-ref"><span class="pp-ref-type">${esc(REF_TYPES[r.type] || REF_TYPES.other)}</span>
+          <span class="pp-ref-text">${esc(r.text || '')}</span>
+          ${r.url ? `<a href="${esc(r.url)}" target="_blank" rel="noopener">open ↗</a>` : ''}
+          <button class="pp-ref-del" data-act="ref-del" data-i="${i}" title="Remove">×</button></div>`).join('')}</div>` : '';
+    return note + list;
+  }
+
+  function editorHtml(x) {
+    const tax = api().TAXONOMY[x.testType] || api().TAXONOMY.GS;
+    const subjOpts = [...new Set([x.subject, ...Object.keys(tax)])].map((s) => `<option ${s === x.subject ? 'selected' : ''}>${esc(s)}</option>`).join('');
+    const themes = tax[x.subject] || [];
+    const themeOpts = [...new Set([x.theme, ...themes])].map((t) => `<option ${t === x.theme ? 'selected' : ''}>${esc(t)}</option>`).join('');
+    const o = x.options || {};
+    return `<div class="pp-editor">
+      <div class="pp-ed-title">✏️ Edit this question <span class="pp-muted">(your changes are saved to GitHub; the AI text stays as a backup)</span></div>
+      <label>Question<textarea data-ed="question" rows="4">${esc(x.question || '')}</textarea></label>
+      <div class="pp-ed-opts">${['A', 'B', 'C', 'D'].map((k) => `<label>${k}<input data-ed-opt="${k}" value="${esc(o[k] || '')}" /></label>`).join('')}</div>
+      <div class="pp-ed-row">
+        <label>Subject<select data-ed="subject" data-ed-subject="1">${subjOpts}</select></label>
+        <label>Theme<select data-ed="theme">${themeOpts}</select></label>
+        <label>Topic<input data-ed="topic" value="${esc(x.topic || '')}" /></label>
+      </div>
+      <label>💡 Key point<textarea data-ed="explanation" rows="2">${esc(x.explanation || '')}</textarea></label>
+      <label>Where you lacked<textarea data-ed="lacked" rows="3">${esc(x.lacked || '')}</textarea></label>
+      <label>🔧 Fix<input data-ed="fix" value="${esc(x.fix || '')}" /></label>
+      <label>🗒️ My note <span class="pp-muted">(mnemonic, your own summary, anything)</span><textarea data-ed="note" rows="3">${esc(itemOf(x).note || '')}</textarea></label>
+      <div class="pp-ed-actions">
+        <button class="p-btn p-btn-primary" data-act="edit-save">Save</button>
+        <button class="p-btn p-btn-ghost" data-act="edit-cancel">Cancel</button>
+        ${x.edited ? '<button class="p-btn p-btn-ghost" data-act="edit-reset" title="Go back to the AI text (keeps your note and sources)">↺ Reset to AI text</button>' : ''}
+      </div></div>`;
+  }
+
+  function refFormHtml() {
+    return `<div class="pp-ref-form">
+      <div class="pp-ed-title">📚 Add a source to refer <span class="pp-muted">(so this doesn't land in the Mistake Book again)</span></div>
+      <div class="pp-ed-row">
+        <label>Type<select data-ref="type">${Object.entries(REF_TYPES).map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join('')}</select></label>
+        <label class="pp-wide">Details<input data-ref="text" placeholder="e.g. Laxmikanth ch. 12 · Notebook 2 p.45 · Lecture 7 at 32:10" /></label>
+      </div>
+      <label>Link (optional)<input data-ref="url" placeholder="https://…" /></label>
+      <div class="pp-ed-actions"><button class="p-btn p-btn-primary" data-act="ref-save">Add source</button><button class="p-btn p-btn-ghost" data-act="ref-cancel">Cancel</button></div>
+    </div>`;
+  }
+
+  function drawBook(el, analyses, mode) {
+    const st = bookState(mode);
+    const isMB = mode === 'mistake';
+    const everything = bookItems(analyses);
+    updateDueBadge(everything);
+    const all = isMB ? everything.filter(inMistakeBook) : everything;
     const today = todayStr();
     const reasonOf = (x) => itemOf(x).reason || 'none';
     const revOf = (x) => {
@@ -1669,57 +1760,68 @@ DATA: ${JSON.stringify(compact)}`;
       return (it.box || 0) >= 4 ? 'mastered' : 'learning';
     };
     const tagMatch = (x, t) => (t === 'T' || t === 'R' ? x.tags.includes(t) : levelOf(x.tags) === t);
-    const needle = mb.q.trim().toLowerCase();
-
-    // Each filter narrows the list; dropdown counts use every OTHER filter, so numbers stay meaningful.
+    const needle = st.q.trim().toLowerCase();
     const pass = (x, skip) =>
-      (skip === 'test' || !mb.test || x.testId === mb.test)
-      && (skip === 'bucket' || (mb.bucket === 'all' ? true : mb.bucket ? x.bucket === mb.bucket : revisable(x)))
-      && (skip === 'subject' || !mb.subject || x.subject === mb.subject)
-      && (skip === 'theme' || !mb.theme || x.theme === mb.theme)
-      && (skip === 'tag' || !mb.tag || tagMatch(x, mb.tag))
-      && (skip === 'reason' || !mb.reason || reasonOf(x) === mb.reason)
-      && (skip === 'rev' || !mb.rev || (revisable(x) && revOf(x) === mb.rev))
-      && (!needle || `${x.question} ${x.topic} ${x.explanation} ${x.theme} ${x.lacked || ''} ${x.solutionText || ''}`.toLowerCase().includes(needle));
+      (skip === 'test' || !st.test || x.testId === st.test)
+      && (skip === 'bucket' || !st.bucket || x.bucket === st.bucket)
+      && (skip === 'subject' || !st.subject || x.subject === st.subject)
+      && (skip === 'theme' || !st.theme || x.theme === st.theme)
+      && (skip === 'tag' || !st.tag || tagMatch(x, st.tag))
+      && (skip === 'reason' || !st.reason || reasonOf(x) === st.reason)
+      && (skip === 'rev' || !isMB || !st.rev || revOf(x) === st.rev)
+      && (skip === 'inbook' || isMB || !st.inbook || (st.inbook === 'yes') === inMistakeBook(x))
+      && (!needle || `${x.question} ${x.topic} ${x.explanation} ${x.theme} ${x.lacked || ''} ${x.solutionText || ''} ${itemOf(x).note || ''} ${(itemOf(x).refs || []).map((r) => r.text).join(' ')}`.toLowerCase().includes(needle));
     const shown = all.filter((x) => pass(x));
-    const dueShown = shown.filter((x) => revisable(x) && isDue(itemOf(x), today));
-    const mistakeCount = all.filter(revisable).length;
+    const dueShown = isMB ? shown.filter((x) => isDue(itemOf(x), today)) : [];
 
     const opt = (v, label, n, cur) => `<option value="${esc(v)}" ${cur === v ? 'selected' : ''}>${esc(label)}${n === undefined ? '' : ` (${n})`}</option>`;
     const count = (skip, fn) => all.filter((x) => pass(x, skip) && fn(x)).length;
     const testSel = `<option value="">All tests (${count('test', () => true)})</option>` + analyses.slice()
       .sort((a, b) => String(b.date).localeCompare(String(a.date)))
-      .map((a) => opt(a.testId, `${a.series ? a.series + ' · ' : ''}${a.name} · ${a.date}`, count('test', (x) => x.testId === a.testId), mb.test)).join('');
+      .map((a) => opt(a.testId, `${a.series ? a.series + ' · ' : ''}${a.name} · ${a.date}`, count('test', (x) => x.testId === a.testId), st.test)).join('');
     const subjects = countBy(all.filter((x) => pass(x, 'subject')), (x) => x.subject);
-    const subjSel = `<option value="">All subjects</option>` + subjects.map(([v, n]) => opt(v, v, n, mb.subject)).join('');
-    const themes = mb.subject ? countBy(all.filter((x) => pass(x, 'theme')), (x) => x.theme) : [];
-    const themeSel = `<option value="">${mb.subject ? 'All themes' : 'Pick a subject first'}</option>` + themes.map(([v, n]) => opt(v, v, n, mb.theme)).join('');
-    const tagSel = `<option value="">Any confidence</option>` + Object.entries(TAG_FILTERS).map(([v, l]) => opt(v, l, count('tag', (x) => tagMatch(x, v)), mb.tag)).join('');
-    const reasonSel = `<option value="">Any reason</option>` + Object.entries(REASONS).map(([v, r]) => opt(v, `${r.icon} ${r.short}`, count('reason', (x) => reasonOf(x) === v), mb.reason)).join('')
-      + opt('none', 'No reason yet', count('reason', (x) => reasonOf(x) === 'none'), mb.reason);
-    const revSel = `<option value="">Any revision status</option>` + Object.entries(REV_FILTERS).map(([v, l]) => opt(v, l, count('rev', (x) => revisable(x) && revOf(x) === v), mb.rev)).join('');
-    const sortSel = Object.entries(SORTS).map(([v, l]) => `<option value="${v}" ${mb.sort === v ? 'selected' : ''}>${l}</option>`).join('');
-
-    // Colour category chips (the same colours as the card badges and "where you lacked" boxes)
-    const catChips = [['', '📚 All mistakes', all.filter((x) => pass(x, 'bucket') && revisable(x)).length],
-      ...BOOK_BUCKETS.map((b) => [b, `${BUCKETS[b].icon} ${BUCKETS[b].label}`, count('bucket', (x) => x.bucket === b)]),
-      ['all', '🗂️ Every question', all.filter((x) => pass(x, 'bucket')).length]]
-      .map(([v, label, n]) => `<button class="pp-chip pp-cat ${v && v !== 'all' ? 'pp-b-' + v : ''} ${mb.bucket === v ? 'active' : ''}" data-f="bucket" data-v="${v}">${label} <span>${n}</span></button>`).join('');
-    const activeFilters = ['test', 'subject', 'theme', 'tag', 'reason', 'rev', 'q'].filter((k) => mb[k]).length + (mb.bucket ? 1 : 0);
+    const subjSel = `<option value="">All subjects</option>` + subjects.map(([v, n]) => opt(v, v, n, st.subject)).join('');
+    const themes = st.subject ? countBy(all.filter((x) => pass(x, 'theme')), (x) => x.theme) : [];
+    const themeSel = `<option value="">${st.subject ? 'All themes' : 'Pick a subject first'}</option>` + themes.map(([v, n]) => opt(v, v, n, st.theme)).join('');
+    const tagSel = `<option value="">Any confidence</option>` + Object.entries(TAG_FILTERS).map(([v, l]) => opt(v, l, count('tag', (x) => tagMatch(x, v)), st.tag)).join('');
+    const reasonSel = `<option value="">Any reason</option>` + Object.entries(REASONS).map(([v, r]) => opt(v, `${r.icon} ${r.short}`, count('reason', (x) => reasonOf(x) === v), st.reason)).join('')
+      + opt('none', 'No reason yet', count('reason', (x) => reasonOf(x) === 'none'), st.reason);
+    const thirdSel = isMB
+      ? `<label>Revision<select data-dd="rev" class="p-select"><option value="">Any revision status</option>${Object.entries(REV_FILTERS).map(([v, l]) => opt(v, l, count('rev', (x) => revOf(x) === v), st.rev)).join('')}</select></label>`
+      : `<label>Mistake Book<select data-dd="inbook" class="p-select"><option value="">In it or not</option>${opt('yes', '📕 In Mistake Book', count('inbook', inMistakeBook), st.inbook)}${opt('no', 'Not in Mistake Book', count('inbook', (x) => !inMistakeBook(x)), st.inbook)}</select></label>`;
+    const sortSel = Object.entries(SORTS).map(([v, l]) => `<option value="${v}" ${st.sort === v ? 'selected' : ''}>${l}</option>`).join('');
+    const present = BOOK_BUCKETS.filter((b) => all.some((x) => x.bucket === b));
+    const catChips = [['', isMB ? '📕 Everything here' : '🗂️ All questions', all.filter((x) => pass(x, 'bucket')).length],
+      ...present.map((b) => [b, `${BUCKETS[b].icon} ${BUCKETS[b].label}`, count('bucket', (x) => x.bucket === b)])]
+      .map(([v, label, n]) => `<button class="pp-chip pp-cat ${v ? 'pp-b-' + v : ''} ${st.bucket === v ? 'active' : ''}" data-f="bucket" data-v="${v}">${label} <span>${n}</span></button>`).join('');
+    const activeFilters = ['test', 'bucket', 'subject', 'theme', 'tag', 'reason', 'rev', 'inbook', 'q'].filter((k) => st[k]).length;
 
     const card = (x) => {
-      const why = revisable(x) && x.bucket !== 'left' ? reasonChips(x) : '';
+      const inMB = inMistakeBook(x);
+      const why = x.bucket !== 'left' && x.bucket !== 'solid' ? reasonChips(x) : '';
       const head = `<header><span class="pp-bucket pp-b-${x.bucket}" title="${esc(BUCKETS[x.bucket].hint)}">${BUCKETS[x.bucket].icon} ${BUCKETS[x.bucket].label}</span>
-          <span class="pp-mq">Q${x.q}</span>${tagChips(x)}<span class="pp-mtest">${esc(x.testName)} · ${esc(x.testDate)}</span></header>
+          <span class="pp-mq">Q${x.q}</span>${tagChips(x)}${!isMB && inMB ? '<span class="pp-inbook">📕 In Mistake Book</span>' : ''}${x.edited ? '<span class="pp-edited" title="You edited this card">✏️ edited</span>' : ''}
+          <span class="pp-mtest">${esc(x.testName)} · ${esc(x.testDate)}</span></header>
           <div class="pp-msubj"><span class="pp-dot"></span>${esc(x.subject)} › ${esc(x.theme)}${x.topic ? ` · ${esc(x.topic)}` : ''}</div>`;
-      const noText = !x.question ? `<div class="pp-muted">${x.lite ? 'Synced without PDFs: run 🧪 Analyse with the PDFs to add the question, solution and notes.' : 'Question text not found in the PDF.'}</div>` : '';
-      return `<article class="pp-mcard pp-lk-card-${x.bucket} pp-tone-${toneOf(x.subject)}">${head}${noText}${qBody(x)}
-        ${why}${revisable(x) ? `<div class="pp-mfoot">${revisionLabel(itemOf(x))}</div>` : ''}</article>`;
+      const noText = !x.question ? `<div class="pp-muted">${x.lite ? 'Synced without PDFs: run 🧪 Analyse with the PDFs to add the question, solution and notes (or ✏️ Edit to type it in).' : 'Question text not found in the PDF (✏️ Edit to type it in).'}</div>` : '';
+      const moveBtn = inMB
+        ? `<button class="pp-act" data-act="to-question" title="Keep it only in the Question Book">${isMB ? '↩ Move to Question Book' : '✓ In Mistake Book · remove'}</button>`
+        : '<button class="pp-act pp-act-add" data-act="to-mistake">➕ Add to Mistake Book</button>';
+      return `<article class="pp-mcard pp-tone-${toneOf(x.subject)}" data-key="${esc(itemKey(x))}">${head}
+        <div class="pp-qview">${noText}${qBody(x)}${refsBlock(x)}</div>
+        <div class="pp-edit-slot"></div>
+        <div class="pp-ref-slot"></div>
+        <div class="pp-card-actions">
+          <button class="pp-act" data-act="edit">✏️ Edit</button>
+          <button class="pp-act" data-act="ref-add">📚 Add source</button>
+          ${moveBtn}
+        </div>
+        ${why}${isMB ? `<div class="pp-mfoot">${revisionLabel(itemOf(x))}</div>` : ''}</article>`;
     };
 
     let body = '';
-    if (!shown.length) body = '<div class="pp-card pp-muted" style="padding:16px;">Nothing matches these filters. <button class="pp-link" data-mb-clear="1">Clear filters</button></div>';
-    else if ((mb.sort || 'subject') === 'subject') {
+    if (!shown.length) body = `<div class="pp-card pp-muted" style="padding:16px;">${all.length ? 'Nothing matches these filters. <button class="pp-link" data-mb-clear="1">Clear filters</button>' : (isMB ? 'Your Mistake Book is empty. Add questions from the 🗂️ Question Book.' : 'No analysed tests yet. Use 🧪 Analyse first.')}</div>`;
+    else if ((st.sort || 'subject') === 'subject') {
       const groups = new Map();
       shown.forEach((x) => {
         if (!groups.has(x.subject)) groups.set(x.subject, new Map());
@@ -1727,29 +1829,32 @@ DATA: ${JSON.stringify(compact)}`;
         if (!g.has(x.theme)) g.set(x.theme, []);
         g.get(x.theme).push(x);
       });
-      const countIn = (themes) => [...themes.values()].reduce((n, l) => n + l.length, 0);
-      body = [...groups.entries()].sort((a, b) => countIn(b[1]) - countIn(a[1])).map(([subj, themes]) => `
+      const countIn = (t) => [...t.values()].reduce((n, l) => n + l.length, 0);
+      body = [...groups.entries()].sort((a, b) => countIn(b[1]) - countIn(a[1])).map(([subj, themesMap]) => `
         <section class="pp-group pp-tone-${toneOf(subj)}">
-          <h4><span class="pp-dot"></span>${esc(subj)} <span class="pp-muted">${countIn(themes)}</span></h4>
-          ${[...themes.entries()].sort((a, b) => b[1].length - a[1].length).map(([theme, list]) => `
+          <h4><span class="pp-dot"></span>${esc(subj)} <span class="pp-muted">${countIn(themesMap)}</span></h4>
+          ${[...themesMap.entries()].sort((a, b) => b[1].length - a[1].length).map(([theme, list]) => `
             <div class="pp-theme"><div class="pp-theme-title">${esc(theme)} <span class="pp-muted">${list.length}</span></div>
-              <div class="pp-mgrid">${list.sort((a, b) => BOOK_BUCKETS.indexOf(a.bucket) - BOOK_BUCKETS.indexOf(b.bucket)).map(card).join('')}</div></div>`).join('')}
+              <div class="pp-mgrid">${list.sort((a, b) => BOOK_BUCKETS.indexOf(a.bucket) - BOOK_BUCKETS.indexOf(b.bucket) || a.q - b.q).map(card).join('')}</div></div>`).join('')}
         </section>`).join('');
     } else {
-      const sorted = shown.slice().sort((a, b) => mb.sort === 'newest'
+      const sorted = shown.slice().sort((a, b) => st.sort === 'newest'
         ? String(b.testDate).localeCompare(String(a.testDate)) || a.q - b.q
         : String(a.testDate).localeCompare(String(b.testDate)) || String(a.testId).localeCompare(String(b.testId)) || a.q - b.q);
       body = `<div class="pp-mgrid">${sorted.map(card).join('')}</div>`;
     }
 
+    const inMBCount = everything.filter(inMistakeBook).length;
     el.innerHTML = `
-      <div class="pp-hero pp-hero-mb">
-        <div class="pp-hero-icon">📕</div>
-        <div><h3>Mistake Book</h3><p>${mistakeCount} questions to learn from across ${analyses.length} test${analyses.length === 1 ? '' : 's'}. Colours show what went wrong; each card says where you lacked and shows the exact solution.</p>
+      <div class="pp-hero ${isMB ? 'pp-hero-mb' : 'pp-hero-qb'}">
+        <div class="pp-hero-icon">${isMB ? '📕' : '🗂️'}</div>
+        <div><h3>${isMB ? 'Mistake Book' : 'Question Book'}</h3><p>${isMB
+          ? `${all.length} questions you're keeping to learn from. Edit notes, add sources, revise the due ones. Move anything back to the 🗂️ Question Book.`
+          : `All ${everything.length} questions from ${analyses.length} test${analyses.length === 1 ? '' : 's'}. ${inMBCount} are in your 📕 Mistake Book; add or remove any with one tap.`}</p>
           <span class="pp-save-status"></span></div>
         <div class="pp-hero-actions">
-          <button class="p-btn pp-revise-btn" id="pp-revise" ${dueShown.length ? '' : 'disabled'}>🔁 Revise ${dueShown.length} due</button>
-          <button class="p-btn p-btn-ghost" id="pp-mb-refresh">↻ Refresh</button>
+          ${isMB ? `<button class="p-btn pp-revise-btn" id="pp-revise" ${dueShown.length ? '' : 'disabled'}>🔁 Revise ${dueShown.length} due</button>` : ''}
+          <button class="p-btn p-btn-ghost" data-act="refresh">↻ Refresh</button>
         </div>
       </div>
       ${analyses.length ? `
@@ -1758,15 +1863,15 @@ DATA: ${JSON.stringify(compact)}`;
         <div class="pp-dd">
           <label>Test<select data-dd="test" class="p-select">${testSel}</select></label>
           <label>Subject<select data-dd="subject" class="p-select">${subjSel}</select></label>
-          <label>Theme<select data-dd="theme" class="p-select" ${mb.subject ? '' : 'disabled'}>${themeSel}</select></label>
+          <label>Theme<select data-dd="theme" class="p-select" ${st.subject ? '' : 'disabled'}>${themeSel}</select></label>
           <label>Confidence<select data-dd="tag" class="p-select">${tagSel}</select></label>
           <label>Why wrong<select data-dd="reason" class="p-select">${reasonSel}</select></label>
-          <label>Revision<select data-dd="rev" class="p-select">${revSel}</select></label>
+          ${thirdSel}
           <label>Sort<select data-dd="sort" class="p-select">${sortSel}</select></label>
         </div>
         <div class="pp-dd-foot">
-          <input id="pp-mb-search" class="p-input" placeholder="Search question, topic, solution, notes…" value="${esc(mb.q)}" />
-          <span class="pp-muted">Showing <b>${shown.length}</b> · ${dueShown.length} due for revision</span>
+          <input data-search="1" class="p-input" placeholder="Search question, topic, solution, notes, sources…" value="${esc(st.q)}" />
+          <span class="pp-muted">Showing <b>${shown.length}</b>${isMB ? ` · ${dueShown.length} due for revision` : ''}</span>
           ${activeFilters ? '<button class="p-btn p-btn-ghost" data-mb-clear="1">✕ Clear filters</button>' : ''}
         </div>
       </div>
@@ -1774,41 +1879,102 @@ DATA: ${JSON.stringify(compact)}`;
       : '<div class="pp-card" style="margin:16px;">No tests analysed yet. Use <b>🧪 Analyse</b> to add your first one.</div>'}`;
 
     setSaveStatus(saving ? 'saving' : mprogDirty ? 'pending' : '');
-    $id('pp-mb-refresh').addEventListener('click', () => renderMistakePane(true));
-    $id('pp-revise').addEventListener('click', () => startRevise(el, analyses, dueShown));
-    el.querySelectorAll('.pp-cat').forEach((b) => b.addEventListener('click', () => { mb.bucket = b.dataset.v; drawMistakes(el, analyses); }));
-    el.querySelectorAll('[data-dd]').forEach((sel) => sel.addEventListener('change', () => {
-      const f = sel.dataset.dd;
-      mb[f] = sel.value;
-      if (f === 'subject') mb.theme = '';
-      drawMistakes(el, analyses);
-    }));
-    el.querySelectorAll('[data-mb-clear]').forEach((b) => b.addEventListener('click', () => {
-      Object.assign(mb, { test: '', bucket: '', subject: '', theme: '', tag: '', reason: '', rev: '', q: '' });
-      drawMistakes(el, analyses);
-    }));
-    // Reason chips update in place (no redraw, so the page doesn't jump).
-    const byKey = new Map(shown.map((x) => [itemKey(x), x]));
-    el.querySelectorAll('.pp-reasons').forEach((row) => row.addEventListener('click', (e) => {
-      const x = byKey.get(row.dataset.key);
-      if (!x) return;
-      if (e.target.closest('.pp-reason-toggle')) { row.classList.toggle('open'); return; }
-      const btn = e.target.closest('.pp-reason');
-      if (!btn) return;
-      patchItem(x, { reason: itemOf(x).reason === btn.dataset.reason ? '' : btn.dataset.reason });
-      refreshReasonRow(row, x);
-    }));
-    const search = $id('pp-mb-search');
-    if (search) {
-      search.addEventListener('input', () => {
-        mb.q = search.value;
-        const pos = search.selectionStart;
-        drawMistakes(el, analyses);
-        const again = $id('pp-mb-search');
-        again.focus();
-        again.setSelectionRange(pos, pos);
-      });
-    }
+    el.__book = { analyses, mode, byKey: new Map(shown.map((x) => [itemKey(x), x])) };
+    if (isMB) { const rv = $id('pp-revise'); if (rv) rv.addEventListener('click', () => startRevise(el, analyses, dueShown)); }
+    bindBook(el);
+  }
+  /** Old name, still used by Revise's "Back" and a few links. */
+  const drawMistakes = (el, analyses) => drawBook(el, analyses, el.id === 'pane-qbook' ? 'question' : 'mistake');
+
+  /** One delegated set of listeners per book pane (cards are re-rendered often). */
+  function bindBook(el) {
+    if (el.__bound) return;
+    el.__bound = true;
+    const redraw = () => drawBook(el, el.__book.analyses, el.__book.mode);
+    const stOf = () => bookState(el.__book.mode);
+    el.addEventListener('click', (e) => {
+      const st = stOf();
+      const cat = e.target.closest('.pp-cat');
+      if (cat) { st.bucket = cat.dataset.v; redraw(); return; }
+      if (e.target.closest('[data-mb-clear]')) {
+        Object.assign(st, { test: '', bucket: '', subject: '', theme: '', tag: '', reason: '', rev: '', inbook: '', q: '' });
+        redraw(); return;
+      }
+      if (e.target.closest('[data-act="refresh"]')) { renderBook(el.__book.mode, true); return; }
+      const card = e.target.closest('.pp-mcard[data-key]');
+      const x = card && el.__book.byKey.get(card.dataset.key);
+      // Reasons ("Why did I get it wrong?")
+      const reasons = e.target.closest('.pp-reasons');
+      if (reasons && x) {
+        if (e.target.closest('.pp-reason-toggle')) { reasons.classList.toggle('open'); return; }
+        const btn = e.target.closest('.pp-reason');
+        if (btn) { patchItem(x, { reason: itemOf(x).reason === btn.dataset.reason ? '' : btn.dataset.reason }); refreshReasonRow(reasons, x); }
+        return;
+      }
+      const act = e.target.closest('[data-act]');
+      if (!act || !x) return;
+      const a = act.dataset.act;
+      if (a === 'to-mistake' || a === 'to-question') { patchItem(x, { book: a === 'to-mistake' ? 'mistake' : 'question' }); redraw(); return; }
+      if (a === 'edit') {
+        card.classList.add('pp-editing');
+        card.querySelector('.pp-edit-slot').innerHTML = editorHtml(x);
+        return;
+      }
+      if (a === 'edit-cancel') { card.classList.remove('pp-editing'); card.querySelector('.pp-edit-slot').innerHTML = ''; return; }
+      if (a === 'edit-reset') { patchItem(x, { edits: {} }); redraw(); return; }
+      if (a === 'edit-save') {
+        const slot = card.querySelector('.pp-edit-slot');
+        const val = (f) => { const i = slot.querySelector(`[data-ed="${f}"]`); return i ? i.value.trim() : ''; };
+        // Keep only what differs from the AI text, so "Reset" and later re-analysis stay clean.
+        const a0 = el.__book.analyses.find((t) => t.testId === x.testId);
+        const orig = (a0 && a0.questions.find((q) => q.q === x.q)) || {};
+        const edits = {};
+        EDIT_FIELDS.forEach((f) => { const v = val(f); if (v !== String(orig[f] || '')) edits[f] = v; });
+        const opts = {};
+        slot.querySelectorAll('[data-ed-opt]').forEach((i) => { const k = i.dataset.edOpt; if (i.value.trim() !== String((orig.options || {})[k] || '')) opts[k] = i.value.trim(); });
+        if (Object.keys(opts).length) edits.options = opts;
+        patchItem(x, { edits, note: val('note') });
+        redraw(); return;
+      }
+      if (a === 'ref-add') { card.querySelector('.pp-ref-slot').innerHTML = refFormHtml(); const t = card.querySelector('[data-ref="text"]'); if (t) t.focus(); return; }
+      if (a === 'ref-cancel') { card.querySelector('.pp-ref-slot').innerHTML = ''; return; }
+      if (a === 'ref-save') {
+        const slot = card.querySelector('.pp-ref-slot');
+        const v = (f) => slot.querySelector(`[data-ref="${f}"]`).value.trim();
+        if (!v('text') && !v('url')) { slot.querySelector('[data-ref="text"]').focus(); return; }
+        const url = v('url') && !/^https?:\/\//i.test(v('url')) ? 'https://' + v('url') : v('url');
+        patchItem(x, { refs: [...(itemOf(x).refs || []), { type: v('type'), text: v('text'), url }] });
+        redraw(); return;
+      }
+      if (a === 'ref-del') {
+        const refs = (itemOf(x).refs || []).slice();
+        refs.splice(Number(act.dataset.i), 1);
+        patchItem(x, { refs });
+        redraw();
+      }
+    });
+    el.addEventListener('change', (e) => {
+      const st = stOf();
+      const dd = e.target.closest('[data-dd]');
+      if (dd) { st[dd.dataset.dd] = dd.value; if (dd.dataset.dd === 'subject') st.theme = ''; redraw(); return; }
+      if (e.target.matches('[data-ed-subject]')) {
+        // Editor: theme list follows the subject
+        const card = e.target.closest('.pp-mcard');
+        const x = el.__book.byKey.get(card.dataset.key);
+        const tax = api().TAXONOMY[(x && x.testType) || 'GS'] || api().TAXONOMY.GS;
+        const themeSel = card.querySelector('[data-ed="theme"]');
+        themeSel.innerHTML = (tax[e.target.value] || ['General']).map((t) => `<option>${esc(t)}</option>`).join('');
+      }
+    });
+    el.addEventListener('input', (e) => {
+      if (!e.target.matches('[data-search]')) return;
+      const st = stOf();
+      st.q = e.target.value;
+      const pos = e.target.selectionStart;
+      redraw();
+      const again = el.querySelector('[data-search]');
+      if (again) { again.focus(); again.setSelectionRange(pos, pos); }
+    });
   }
 
   // ---------------------------------------------------------------------
@@ -2277,6 +2443,7 @@ DATA: ${JSON.stringify(compact)}`;
     if (!api()) { console.warn('PrelimsAPI missing: prelims-pipeline.js loaded before index.html main script?'); return; }
     document.querySelectorAll('.prelims-sub-btn[data-pane="analyse"]').forEach((b) => b.addEventListener('click', renderAnalysePane));
     document.querySelectorAll('.prelims-sub-btn[data-pane="mistakes"]').forEach((b) => b.addEventListener('click', () => renderMistakePane(false)));
+    document.querySelectorAll('.prelims-sub-btn[data-pane="qbook"]').forEach((b) => b.addEventListener('click', () => renderBook('question', false)));
     document.querySelectorAll('.prelims-sub-btn[data-pane="progress"]').forEach((b) => b.addEventListener('click', () => renderProgressPane(false)));
 
     // Prelims bar (top right): replace the Mains model list ("All Vision Models", consensus…) with the

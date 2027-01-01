@@ -1246,9 +1246,10 @@
   <!-- ===== PRELIMS SECTION ===== -->
   <section class="view" id="view-prelims">
     <nav class="prelims-sub-nav">
-      <!-- Main loop: Log → Analyse → Mistake Book → Progress. The last three are built by prelims-pipeline.js (data in the GitHub vault). -->
+      <!-- Main loop: Log → Analyse → Question Book → Mistake Book → Progress. The last three are built by prelims-pipeline.js (data in the GitHub vault). -->
       <button class="prelims-sub-btn active" data-pane="omr">📝 Log Test</button>
       <button class="prelims-sub-btn pp-nav" data-pane="analyse">🧪 Analyse</button>
+      <button class="prelims-sub-btn pp-nav" data-pane="qbook">🗂️ Question Book</button>
       <button class="prelims-sub-btn pp-nav" data-pane="mistakes">📕 Mistake Book</button>
       <button class="prelims-sub-btn pp-nav" data-pane="progress">📈 Progress</button>
       <!-- Not a .prelims-sub-btn (that class switches panes); toggles the row below. -->
@@ -1518,6 +1519,7 @@
 
     <!-- ANALYSE TEST + MISTAKE BOOK (rendered by prelims-pipeline.js) -->
     <div class="prelims-pane" id="pane-analyse"></div>
+    <div class="prelims-pane" id="pane-qbook"></div>
     <div class="prelims-pane" id="pane-mistakes"></div>
     <div class="prelims-pane" id="pane-progress"></div>
 
