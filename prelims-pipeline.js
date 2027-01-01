@@ -199,6 +199,8 @@
         testId: a.testId, name: a.name, date: a.date, series: a.series || '', lite: !!a.lite, score: a.score, total: a.total,
         // Shorter/sectional tests scaled to a full paper so scores compare (e.g. 60/100 → 120/200).
         scaled: fullTotal && a.total && a.total !== fullTotal ? round2((a.score / a.total) * fullTotal) : a.score,
+        // % of the test's maximum marks: what Progress charts, so 50- and 100-question tests compare directly.
+        pct: a.total ? Math.round((a.score / a.total) * 1000) / 10 : 0,
         acc: pct(o.correct, o.attempted), attempted: o.attempted, e3Acc: e3 && e3.attempted ? pct(e3.correct, e3.attempted) : null,
         overconfident: o.overconfident, lucky: o.lucky, unmarked: o.unmarked || 0, left: o.left,
       };
@@ -2426,7 +2428,8 @@ DATA: ${JSON.stringify(compact)}`;
   // Progress pane (cross-test dashboard, all from GitHub)
   // =====================================================================
   const prog = { type: 'GS' };
-  const TARGET_KEY = (type) => 'upsc_prelims_target_' + type;
+  const TARGET_KEY = (type) => 'upsc_prelims_target_pct_' + type; // % of max marks
+  const OLD_TARGET_KEY = (type) => 'upsc_prelims_target_' + type; // marks out of a full paper (before %)
   const VERDICT = {
     attempt: { icon: '✅', text: 'Attempt' },
     borderline: { icon: '🤔', text: 'Borderline' },
@@ -2435,27 +2438,32 @@ DATA: ${JSON.stringify(compact)}`;
   };
 
   function getTarget(type) {
-    try { return parseFloat(localStorage.getItem(TARGET_KEY(type))) || null; } catch { return null; }
+    try {
+      const v = parseFloat(localStorage.getItem(TARGET_KEY(type)));
+      if (v) return v;
+      const old = parseFloat(localStorage.getItem(OLD_TARGET_KEY(type)));
+      return old ? Math.round((old / (api().qCount(type) * api().SCORE_CORRECT)) * 1000) / 10 : null;
+    } catch { return null; }
   }
 
   /** Simple inline SVG line chart of score per test with an optional target line. */
-  function scoreChart(rows, target, total) {
+  function scoreChart(rows, target) {
     if (!rows.length) return '';
     const W = 640, H = 220, L = 40, R = 14, T = 18, B = 34;
-    const vals = rows.map((r) => r.scaled).concat(target ? [target] : []);
+    const vals = rows.map((r) => r.pct).concat(target ? [target] : []);
     const lo = Math.max(0, Math.floor((Math.min(...vals) - 10) / 10) * 10);
-    const hi = Math.min(total, Math.ceil((Math.max(...vals) + 10) / 10) * 10);
+    const hi = Math.min(100, Math.ceil((Math.max(...vals) + 10) / 10) * 10);
     const x = (i) => (rows.length === 1 ? (L + W - R) / 2 : L + (i * (W - L - R)) / (rows.length - 1));
     const y = (v) => T + ((hi - v) * (H - T - B)) / Math.max(1, hi - lo);
     const grid = [0, 0.25, 0.5, 0.75, 1].map((f) => {
       const v = Math.round(lo + f * (hi - lo));
-      return `<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" class="pp-grid"/><text x="${L - 6}" y="${y(v) + 4}" text-anchor="end" class="pp-axis">${v}</text>`;
+      return `<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" class="pp-grid"/><text x="${L - 6}" y="${y(v) + 4}" text-anchor="end" class="pp-axis">${v}%</text>`;
     }).join('');
-    const path = rows.map((r, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(r.scaled).toFixed(1)}`).join(' ');
-    const pts = rows.map((r, i) => `<circle cx="${x(i)}" cy="${y(r.scaled)}" r="4" class="pp-pt"><title>${esc(r.name)} · ${esc(r.date)}: ${r.score}/${r.total}${r.scaled !== r.score ? ` (scaled ${r.scaled})` : ''}</title></circle>
-      <text x="${x(i)}" y="${y(r.scaled) - 9}" text-anchor="middle" class="pp-val">${Math.round(r.scaled)}</text>
+    const path = rows.map((r, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(r.pct).toFixed(1)}`).join(' ');
+    const pts = rows.map((r, i) => `<circle cx="${x(i)}" cy="${y(r.pct)}" r="4" class="pp-pt"><title>${esc(r.name)} · ${esc(r.date)}: ${r.score}/${r.total} marks = ${r.pct}%</title></circle>
+      <text x="${x(i)}" y="${y(r.pct) - 9}" text-anchor="middle" class="pp-val">${Math.round(r.pct)}%</text>
       <text x="${x(i)}" y="${H - 12}" text-anchor="middle" class="pp-axis">${esc(String(r.date).slice(5))}</text>`).join('');
-    const tgt = target ? `<line x1="${L}" x2="${W - R}" y1="${y(target)}" y2="${y(target)}" class="pp-target"/><text x="${L + 4}" y="${y(target) - 5}" text-anchor="start" class="pp-target-lbl">Target ${target}</text>` : '';
+    const tgt = target ? `<line x1="${L}" x2="${W - R}" y1="${y(target)}" y2="${y(target)}" class="pp-target"/><text x="${L + 4}" y="${y(target) - 5}" text-anchor="start" class="pp-target-lbl">Target ${target}%</text>` : '';
     return `<svg viewBox="0 0 ${W} ${H}" class="pp-chart" role="img" aria-label="Score per test">${grid}${tgt}<path d="${path}" class="pp-line"/>${pts}</svg>`;
   }
 
@@ -2520,15 +2528,14 @@ DATA: ${JSON.stringify(compact)}`;
     const total = P.qCount(prog.type) * C; // a full paper: 200 GS, 160 CSAT
     const agg = aggregateProgress(analyses, C, W, total);
     const rows = agg.rows;
-    const scaledAny = rows.some((r) => r.scaled !== r.score);
     const target = getTarget(prog.type);
     const unsynced = unsyncedTests(index);
     const last = (k) => rows.slice(-k);
-    const avg = (list) => (list.length ? round2(list.reduce((s, r) => s + r.scaled, 0) / list.length) : null);
+    const avg = (list) => (list.length ? Math.round((list.reduce((s, r) => s + r.pct, 0) / list.length) * 10) / 10 : null);
     const recent = avg(last(3));
     const before = avg(rows.slice(-6, -3));
-    const delta = recent != null && before != null ? round2(recent - before) : null;
-    const best = rows.length ? rows.reduce((m, r) => (r.scaled > m.scaled ? r : m)) : null;
+    const delta = recent != null && before != null ? Math.round((recent - before) * 10) / 10 : null;
+    const best = rows.length ? rows.reduce((m, r) => (r.pct > m.pct ? r : m)) : null;
     const lite = rows.filter((r) => r.lite).length;
 
     const ruleCard = (l, label) => {
@@ -2594,21 +2601,21 @@ DATA: ${JSON.stringify(compact)}`;
         <div class="pp-chip-row">
           ${['GS', 'CSAT'].map((t) => `<button class="pp-chip ${prog.type === t ? 'active' : ''}" data-prog-type="${t}">${t}</button>`).join('')}
         </div>
-        <label class="pp-target-in">🎯 Target score <input id="pp-target" type="number" min="0" max="${total}" step="1" class="p-input" value="${target ?? ''}" placeholder="e.g. 110" /></label>
+        <label class="pp-target-in">🎯 Target % <input id="pp-target" type="number" min="0" max="100" step="0.5" class="p-input" value="${target ?? ''}" placeholder="e.g. 55" /></label>
       </div>
       ${unsynced.length ? `<div class="pp-card pp-sync"><b>⬆️ ${unsynced.length} older test${unsynced.length === 1 ? '' : 's'} in this browser ${unsynced.length === 1 ? 'needs' : 'need'} syncing to GitHub (new, or synced before the latest fixes).</b>
         <span class="pp-muted">Sync copies your answers, key, tags and subjects so Progress covers your full history. No PDFs or AI needed.</span>
         <div><button class="p-btn p-btn-primary" id="pp-sync">Sync old tests</button> <span id="pp-sync-status" class="pp-muted"></span></div></div>` : ''}
       ${!rows.length ? `<div class="pp-card">No ${prog.type} tests in GitHub yet. Analyse a test${unsynced.length ? ' or sync your old ones above' : ''} to see progress.</div>` : `
       <div class="pp-stats">
-        <div class="pp-stat pp-stat-main"><b>${rows[rows.length - 1].scaled}</b><span>latest / ${total}</span></div>
-        <div class="pp-stat"><b>${recent ?? '–'}</b><span>average of last 3</span></div>
-        <div class="pp-stat"><b class="${delta == null ? '' : delta >= 0 ? 'pp-pos' : 'pp-neg'}">${delta == null ? '–' : (delta >= 0 ? '+' : '') + delta}</b><span>vs the 3 before</span></div>
-        <div class="pp-stat"><b>${best ? best.scaled : '–'}</b><span>best${best ? ' · ' + esc(best.name) : ''}</span></div>
+        <div class="pp-stat pp-stat-main"><b>${rows[rows.length - 1].pct}%</b><span>latest (${rows[rows.length - 1].score}/${rows[rows.length - 1].total})</span></div>
+        <div class="pp-stat"><b>${recent != null ? recent + '%' : '–'}</b><span>average of last 3</span></div>
+        <div class="pp-stat"><b class="${delta == null ? '' : delta >= 0 ? 'pp-pos' : 'pp-neg'}">${delta == null ? '–' : (delta >= 0 ? '+' : '') + delta + ' pts'}</b><span>vs the 3 before</span></div>
+        <div class="pp-stat"><b>${best ? best.pct + '%' : '–'}</b><span>best${best ? ' · ' + esc(best.name) : ''}</span></div>
         <div class="pp-stat"><b>${rows.length}</b><span>tests${lite ? ` (${lite} synced without PDFs)` : ''}</span></div>
-        ${target ? `<div class="pp-stat"><b class="${(recent ?? 0) >= target ? 'pp-pos' : 'pp-neg'}">${recent != null ? round2(recent - target) : '–'}</b><span>last-3 average vs target</span></div>` : ''}
+        ${target ? `<div class="pp-stat"><b class="${(recent ?? 0) >= target ? 'pp-pos' : 'pp-neg'}">${recent != null ? round2(recent - target) : '–'}</b><span>last-3 average vs target (% points)</span></div>` : ''}
       </div>
-      <div class="pp-card"><b>Score per test</b>${scaledAny ? ` <span class="pp-muted">Shorter tests are scaled to ${total} so they compare; hover a point for the real score.</span>` : ''}${scoreChart(rows, target, total)}</div>
+      <div class="pp-card"><b>Score per test</b> <span class="pp-muted">% of maximum marks, so 50- and 100-question tests compare; hover a point for the marks.</span>${scoreChart(rows, target)}</div>
       <div class="pp-card"><b>Your attempt rule</b> <span class="pp-muted">From all ${prog.type} tests. A guess pays off above ${Math.round(agg.breakEven * 100)}% accuracy.</span>
         <div class="pp-rules">${ruleCard('E3', 'E3 · Sure')}${ruleCard('E2', 'E2 · 50:50')}${ruleCard('E1', 'E1 · 1 of 3')}${ruleCard('E0', 'E0 · Pure guess')}</div>
         <div class="pp-muted" style="margin-top:6px;">
@@ -2631,7 +2638,7 @@ DATA: ${JSON.stringify(compact)}`;
         <div class="pp-table-wrap"><table class="pp-table">
           <tr><th>Date</th><th>Test</th><th>Score</th><th>Accuracy</th><th>E3 right</th><th>⚠️</th><th>🍀</th><th>❔</th><th>⬜</th><th></th></tr>
           ${rows.slice().reverse().map((r) => `<tr><td>${esc(r.date)}</td><td>${esc(r.series ? r.series + ' · ' : '')}${esc(r.name)}${r.lite ? ' <span class="pp-muted" title="Synced without PDFs: re-run Analyse Test with the PDFs to add question text">(synced)</span>' : ''}</td>
-            <td><b>${r.score}</b><span class="pp-muted">/${r.total}</span></td><td>${r.acc}%</td><td>${r.e3Acc == null ? '–' : r.e3Acc + '%'}</td><td>${r.overconfident || ''}</td><td>${r.lucky || ''}</td><td>${r.unmarked || ''}</td><td>${r.left || ''}</td>
+            <td><b>${r.pct}%</b> <span class="pp-muted">${r.score}/${r.total}</span></td><td>${r.acc}%</td><td>${r.e3Acc == null ? '–' : r.e3Acc + '%'}</td><td>${r.overconfident || ''}</td><td>${r.lucky || ''}</td><td>${r.unmarked || ''}</td><td>${r.left || ''}</td>
             <td><button class="pp-link" data-open-mb="${esc(r.testId)}">Mistakes →</button></td></tr>`).join('')}
         </table></div></div>`}`;
 
