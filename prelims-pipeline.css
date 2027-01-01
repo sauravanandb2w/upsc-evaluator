@@ -311,3 +311,6 @@ button.pp-weak-item:hover { outline: 2px solid var(--danger); }
 .pp-log-error { color: #fca5a5; }
 .pp-live-actions { display: flex; justify-content: flex-end; margin-top: 8px; }
 .pp-live-actions .p-btn { padding: 5px 12px; font-size: 12px; }
+.pp-live-model { margin-left: auto; font-size: 12px; font-weight: 600; color: var(--primary); background: var(--primary-soft); padding: 3px 10px; border-radius: 999px; }
+.pp-live-model:empty { display: none; }
+.pp-live-model + .pp-live-time { margin-left: 8px; }

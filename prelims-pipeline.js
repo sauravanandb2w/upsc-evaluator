@@ -519,6 +519,7 @@
     setup.tried = [...(setup.tried || []), setup.model];
     liveLog(`🔀 ${setup.model} is busy, switching to ${alt} for the rest of this run`, 'warn');
     setup.model = alt;
+    liveModel(setup);
     return true;
   }
 
@@ -530,7 +531,7 @@
         if (isTransient(e) && attempt < 6) {
           const wait = e.isRateLimit ? Math.min(e.retryAfter || 30, 65) : Math.min(5 * 2 ** attempt, 45);
           const why = e.isRateLimit ? 'rate limited' : (/Failed to fetch|NetworkError/i.test(e.message) ? 'network error' : 'model busy (' + (e.message.match(/\d{3}/) || ['5xx'])[0] + ')');
-          liveLog(`⚠️ ${label}${why}, retry ${attempt + 1}/6 in ${wait}s`, 'warn');
+          liveLog(`⚠️ ${label}${setup.model}: ${why}, retry ${attempt + 1}/6 in ${wait}s`, 'warn');
           if (onWait) onWait(wait);
           await sleep(wait * 1000);
           if (!e.isRateLimit && attempt === 2) switchModel(setup); // after 3 busy errors in a row, try another model
@@ -632,6 +633,10 @@ DATA: ${JSON.stringify(compact)}`;
     el.appendChild(row);
     if (atBottom) el.scrollTop = el.scrollHeight;
   }
+  function liveModel(setup) {
+    const el = $id('pp-live-model');
+    if (el) el.textContent = `🤖 ${(PROVIDERS[setup.provider] || {}).name || setup.provider} · ${setup.model}`;
+  }
   function livePhase(name, frac) {
     live.phases[name] = Math.max(0, Math.min(1, frac));
     const done = Object.entries(PHASE_WEIGHT).reduce((n, [k, w]) => n + w * (live.phases[k] || 0), 0);
@@ -647,7 +652,7 @@ DATA: ${JSON.stringify(compact)}`;
     el.hidden = false;
     el.innerHTML = `
       <div class="pp-live-head"><span class="pp-live-dot"></span><b id="pp-live-title">${esc(title)}</b>
-        <span class="pp-live-time" id="pp-live-time">00:00</span><span class="pp-live-pct" id="pp-live-pct">0%</span></div>
+        <span class="pp-live-model" id="pp-live-model"></span><span class="pp-live-time" id="pp-live-time">00:00</span><span class="pp-live-pct" id="pp-live-pct">0%</span></div>
       <div class="pp-live-bar"><span id="pp-live-fill"></span></div>
       <div class="pp-muted pp-live-note">Runs in this browser tab. Keep it open; refreshing or closing the tab stops the run.</div>
       <div class="pp-log" id="pp-log"></div>
@@ -713,7 +718,9 @@ DATA: ${JSON.stringify(compact)}`;
     try {
       const setup = llmSetup();
       const n = P.qCount(test.type, test.numQ);
-      liveLog(`Test ${test.id} · ${n} questions · ${Object.keys(test.responses || {}).length} answered · model ${setup.provider}/${setup.model}`);
+      liveModel(setup);
+      liveLog(`🤖 Model: ${(PROVIDERS[setup.provider] || {}).name || setup.provider} · ${setup.model}`);
+      liveLog(`Test ${test.id} · ${n} questions · ${Object.keys(test.responses || {}).length} answered`);
 
       progress('pdf', 'Reading PDFs…', 'run');
       livePhase('pdf', 0.2);
@@ -744,7 +751,7 @@ DATA: ${JSON.stringify(compact)}`;
         try {
           const items = await extractChunk((t) => solutionPrompt(test.type, n, t), chunk, setup, onWait, 0, label);
           solItems = solItems.concat(items);
-          liveLog(`← ${label}${itemsSummary(items)} in ${((Date.now() - t0) / 1000).toFixed(1)}s`, 'ok');
+          liveLog(`← ${label}${itemsSummary(items)} in ${((Date.now() - t0) / 1000).toFixed(1)}s · ${setup.model}`, 'ok');
           return true;
         } catch (e) {
           liveLog(`⛔ ${label}failed: ${e.message.slice(0, 160)}`, 'error');
@@ -811,12 +818,12 @@ DATA: ${JSON.stringify(compact)}`;
           if (!still.length) return;
           const label = `QP part ${i + 1}/${qpChunks.length}: `;
           const t0 = Date.now();
-          liveLog(`→ ${label}looking for ${still.length} questions`);
+          liveLog(`→ ${label}looking for ${still.length} questions with ${setup.model}`);
           try {
             const got = (await extractChunk((t) => questionPrompt(still, t), chunk, setup, onWait, 0, label))
               .filter((x) => still.includes(parseInt(x.q, 10)));
             qItems = qItems.concat(got);
-            liveLog(`← ${label}${got.length} question texts in ${((Date.now() - t0) / 1000).toFixed(1)}s`, 'ok');
+            liveLog(`← ${label}${got.length} question texts in ${((Date.now() - t0) / 1000).toFixed(1)}s · ${setup.model}`, 'ok');
           } catch (e) {
             liveLog(`⛔ ${label}failed: ${e.message.slice(0, 160)} (those questions just won't have text)`, 'error');
           }
@@ -851,7 +858,7 @@ DATA: ${JSON.stringify(compact)}`;
       liveLog(`📊 Score ${scored.score}/${scored.total} · asking ${setup.model} for feedback…`);
       try {
         analysis.summary = await llmJson(summaryPrompt(analysis), setup, onWait, 'Feedback: ');
-        liveLog(`← Feedback: "${String(analysis.summary.headline || '').slice(0, 140)}"`, 'ok');
+        liveLog(`← Feedback (${setup.model}): "${String(analysis.summary.headline || '').slice(0, 140)}"`, 'ok');
         livePhase('summary', 1);
         progress('stats', 'Analysis and AI feedback ready.', 'done');
       } catch (e) {
