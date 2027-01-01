@@ -283,3 +283,31 @@ button.pp-weak-item:hover { outline: 2px solid var(--danger); }
 .pp-model-row { display: flex; align-items: flex-end; gap: 10px; flex-wrap: wrap; }
 .pp-model { display: flex; flex-direction: column; gap: 4px; font-size: 12px; font-weight: 600; color: var(--text-soft); flex: 1; min-width: 220px; }
 .pp-model .p-select { width: 100%; font-size: 13px; padding: 8px 10px; }
+
+/* Analyse: live panel (progress bar, timer, log of every AI call) */
+.pp-live { background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 14px; margin: 4px 0 12px; box-shadow: var(--shadow); }
+.pp-live[hidden] { display: none; }
+.pp-live-head { display: flex; align-items: center; gap: 10px; font-size: 14px; }
+.pp-live-dot { width: 10px; height: 10px; border-radius: 50%; background: #22c55e; box-shadow: 0 0 0 0 rgba(34,197,94,.6); animation: pp-pulse 1.4s infinite; flex-shrink: 0; }
+.pp-live-done .pp-live-dot { animation: none; }
+.pp-live-failed .pp-live-dot { background: var(--danger); }
+@keyframes pp-pulse { 0% { box-shadow: 0 0 0 0 rgba(34,197,94,.55); } 70% { box-shadow: 0 0 0 9px rgba(34,197,94,0); } 100% { box-shadow: 0 0 0 0 rgba(34,197,94,0); } }
+.pp-live-time { margin-left: auto; font-variant-numeric: tabular-nums; color: var(--text-muted); font-size: 13px; }
+.pp-live-pct { font-weight: 800; font-variant-numeric: tabular-nums; min-width: 42px; text-align: right; }
+.pp-live-bar { height: 10px; border-radius: 6px; background: var(--border); overflow: hidden; margin: 10px 0 6px; }
+.pp-live-bar span { display: block; height: 100%; width: 0; background: var(--grad, var(--primary)); transition: width .4s ease;
+  background-size: 200% 100%; animation: pp-shimmer 2s linear infinite; }
+.pp-live-done .pp-live-bar span { animation: none; }
+.pp-live-failed .pp-live-bar span { background: var(--danger); }
+@keyframes pp-shimmer { 0% { filter: brightness(1); } 50% { filter: brightness(1.18); } 100% { filter: brightness(1); } }
+.pp-live-note { margin-bottom: 8px; }
+.pp-log {
+  max-height: 260px; overflow-y: auto; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; line-height: 1.55;
+  background: #0b1020; color: #cbd5e1; border-radius: 10px; padding: 10px 12px;
+}
+.pp-log > div { white-space: pre-wrap; word-break: break-word; }
+.pp-log-ok { color: #86efac; }
+.pp-log-warn { color: #fcd34d; }
+.pp-log-error { color: #fca5a5; }
+.pp-live-actions { display: flex; justify-content: flex-end; margin-top: 8px; }
+.pp-live-actions .p-btn { padding: 5px 12px; font-size: 12px; }

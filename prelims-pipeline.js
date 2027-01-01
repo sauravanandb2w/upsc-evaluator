@@ -508,15 +508,32 @@
     return { provider, model, key };
   }
 
-  async function llmJson(prompt, setup, onWait) {
+  /** Errors worth retrying: rate limits, "model busy / high demand" (5xx), and network blips. */
+  const isTransient = (e) => e.isRateLimit
+    || /API error (500|502|503|504)|overload|UNAVAILABLE|high demand|try again later|Failed to fetch|NetworkError|timed? ?out/i.test(e.message || '');
+
+  /** If the chosen model keeps saying it's busy, move this run to another model of the same provider. */
+  function switchModel(setup) {
+    const alt = analyseModels(setup.provider).map((m) => m.id).find((id) => id !== setup.model && !(setup.tried || []).includes(id));
+    if (!alt) return false;
+    setup.tried = [...(setup.tried || []), setup.model];
+    liveLog(`🔀 ${setup.model} is busy, switching to ${alt} for the rest of this run`, 'warn');
+    setup.model = alt;
+    return true;
+  }
+
+  async function llmJson(prompt, setup, onWait, label = '') {
     for (let attempt = 0; ; attempt++) {
       try {
         return await callLLM(setup.provider, setup.model, prompt, setup.key, null, true);
       } catch (e) {
-        if (e.isRateLimit && attempt < 4) {
-          const wait = Math.min(e.retryAfter || 30, 65);
+        if (isTransient(e) && attempt < 6) {
+          const wait = e.isRateLimit ? Math.min(e.retryAfter || 30, 65) : Math.min(5 * 2 ** attempt, 45);
+          const why = e.isRateLimit ? 'rate limited' : (/Failed to fetch|NetworkError/i.test(e.message) ? 'network error' : 'model busy (' + (e.message.match(/\d{3}/) || ['5xx'])[0] + ')');
+          liveLog(`⚠️ ${label}${why}, retry ${attempt + 1}/6 in ${wait}s`, 'warn');
           if (onWait) onWait(wait);
           await sleep(wait * 1000);
+          if (!e.isRateLimit && attempt === 2) switchModel(setup); // after 3 busy errors in a row, try another model
           continue;
         }
         throw e;
@@ -543,15 +560,16 @@
   }
 
   /** One chunk → items[]. If the model returns broken JSON (often truncation), retries once as two halves. */
-  async function extractChunk(buildPrompt, text, setup, onWait, depth = 0) {
+  async function extractChunk(buildPrompt, text, setup, onWait, depth = 0, label = '') {
     try {
-      const r = await llmJson(buildPrompt(text), setup, onWait);
+      const r = await llmJson(buildPrompt(text), setup, onWait, label);
       return Array.isArray(r && r.items) ? r.items : [];
     } catch (e) {
       if (!e.isRateLimit && depth < 1 && /Invalid JSON|Empty response/.test(e.message) && text.length > 2500) {
         const mid = Math.floor(text.length / 2);
-        const a = await extractChunk(buildPrompt, text.slice(0, mid + 600), setup, onWait, depth + 1);
-        const b = await extractChunk(buildPrompt, text.slice(mid - 600), setup, onWait, depth + 1);
+        liveLog(`✂️ ${label}reply was cut off, retrying as two halves`, 'warn');
+        const a = await extractChunk(buildPrompt, text.slice(0, mid + 600), setup, onWait, depth + 1, label + '(1/2) ');
+        const b = await extractChunk(buildPrompt, text.slice(mid - 600), setup, onWait, depth + 1, label + '(2/2) ');
         return a.concat(b);
       }
       throw e;
@@ -598,6 +616,66 @@ DATA: ${JSON.stringify(compact)}`;
   // Pipeline run
   // =====================================================================
   let steps = [];
+  // Live panel (progress bar + timer + log) for the current run.
+  const live = { t0: 0, timer: null, lines: [], running: false, phases: {} };
+  const PHASE_WEIGHT = { pdf: 5, key: 55, qtext: 25, summary: 5, save: 10 };
+  function fmtClock(ms) { const s = Math.floor(ms / 1000); return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`; }
+  function liveLog(text, level = 'info') {
+    if (!live.t0) return;
+    live.lines.push({ t: Date.now() - live.t0, text, level });
+    const el = $id('pp-log');
+    if (!el) return;
+    const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 20;
+    const row = document.createElement('div');
+    row.className = 'pp-log-' + level;
+    row.textContent = `[${fmtClock(Date.now() - live.t0)}] ${text}`;
+    el.appendChild(row);
+    if (atBottom) el.scrollTop = el.scrollHeight;
+  }
+  function livePhase(name, frac) {
+    live.phases[name] = Math.max(0, Math.min(1, frac));
+    const done = Object.entries(PHASE_WEIGHT).reduce((n, [k, w]) => n + w * (live.phases[k] || 0), 0);
+    const bar = $id('pp-live-fill');
+    if (bar) bar.style.width = Math.round(done) + '%';
+    const pctEl = $id('pp-live-pct');
+    if (pctEl) pctEl.textContent = Math.round(done) + '%';
+  }
+  function liveStart(title) {
+    live.t0 = Date.now(); live.lines = []; live.phases = {}; live.running = true;
+    const el = $id('pp-live');
+    if (!el) return;
+    el.hidden = false;
+    el.innerHTML = `
+      <div class="pp-live-head"><span class="pp-live-dot"></span><b id="pp-live-title">${esc(title)}</b>
+        <span class="pp-live-time" id="pp-live-time">00:00</span><span class="pp-live-pct" id="pp-live-pct">0%</span></div>
+      <div class="pp-live-bar"><span id="pp-live-fill"></span></div>
+      <div class="pp-muted pp-live-note">Runs in this browser tab. Keep it open; refreshing or closing the tab stops the run.</div>
+      <div class="pp-log" id="pp-log"></div>
+      <div class="pp-live-actions"><button type="button" class="p-btn p-btn-ghost" id="pp-log-copy">Copy log</button></div>`;
+    $id('pp-log-copy').addEventListener('click', () => {
+      const text = live.lines.map((l) => `[${fmtClock(l.t)}] ${l.text}`).join('\n');
+      navigator.clipboard.writeText(text).then(() => { $id('pp-log-copy').textContent = '✅ Copied'; }, () => {});
+    });
+    clearInterval(live.timer);
+    live.timer = setInterval(() => { const t = $id('pp-live-time'); if (t) t.textContent = fmtClock(Date.now() - live.t0); }, 1000);
+  }
+  function liveEnd(ok, msg) {
+    live.running = false;
+    clearInterval(live.timer);
+    const el = $id('pp-live');
+    if (el) el.classList.toggle('pp-live-failed', !ok), el.classList.add('pp-live-done');
+    const title = $id('pp-live-title');
+    if (title) title.textContent = msg;
+    if (ok) Object.keys(PHASE_WEIGHT).forEach((k) => livePhase(k, 1));
+  }
+  window.addEventListener('beforeunload', (e) => { if (live.running) { e.preventDefault(); e.returnValue = ''; } });
+  /** "Q12–Q18 · e.g. Q12=B, Q13=D" for the log. */
+  function itemsSummary(items) {
+    const qs = items.map((x) => parseInt(x.q, 10)).filter(Boolean).sort((a, b) => a - b);
+    if (!qs.length) return 'no questions found in this part';
+    const sample = items.filter((x) => x.answer).slice(0, 4).map((x) => `Q${x.q}=${normAnswer(x.answer)}`).join(', ');
+    return `${items.length} question${items.length === 1 ? '' : 's'} (Q${qs[0]}–Q${qs[qs.length - 1]})${sample ? ' · e.g. ' + sample : ''}`;
+  }
   /** Test to pre-select when Analyse opens (set by Log Test's "Analyse this test now →"). */
   let pendingTestId = null;
   function progress(id, text, state) {
@@ -630,16 +708,21 @@ DATA: ${JSON.stringify(compact)}`;
     steps = [];
     $id('pp-report').innerHTML = '';
     const base = `tests/${test.id}`;
-    const onWait = (s) => progress('wait', `Rate limited by the AI provider: waiting ${s}s, then continuing…`, 'warn');
+    const onWait = (s) => progress('wait', `AI provider busy or rate limiting: waiting ${s}s, then continuing…`, 'warn');
+    liveStart(`Analysing ${test.name}…`);
     try {
       const setup = llmSetup();
       const n = P.qCount(test.type, test.numQ);
+      liveLog(`Test ${test.id} · ${n} questions · ${Object.keys(test.responses || {}).length} answered · model ${setup.provider}/${setup.model}`);
 
       progress('pdf', 'Reading PDFs…', 'run');
+      livePhase('pdf', 0.2);
       const qp = await fileOrVault('pp-qp', `${base}/qp.pdf`, 'question paper');
       const sol = await fileOrVault('pp-sol', `${base}/solution.pdf`, 'answer key / solution');
       const [qpPages, solPages] = await Promise.all([pdfPages(qp.file), pdfPages(sol.file)]);
       progress('pdf', `Read ${qpPages.length} QP pages and ${solPages.length} solution pages.`, 'done');
+      livePhase('pdf', 1);
+      liveLog(`📄 Read ${qpPages.length} QP pages (${qpPages.join('').length.toLocaleString()} chars)${qp.fromVault ? ' from GitHub' : ''} and ${solPages.length} solution pages (${solPages.join('').length.toLocaleString()} chars)${sol.fromVault ? ' from GitHub' : ''}`);
 
       // 1) Answer key, explanations, subject/topic for every question
       // Bigger chunks + several AI calls at once (was: small chunks one by one, ~10+ min for a long solution booklet).
@@ -651,14 +734,39 @@ DATA: ${JSON.stringify(compact)}`;
         return true;
       };
       let solDone = 0;
+      const solFailed = [];
       progress('key', `Extracting answer key and topics… 0/${solChunks.length} parts`, 'run');
-      await runPool(solChunks, poolSize(setup), async (chunk) => {
-        const items = await extractChunk((t) => solutionPrompt(test.type, n, t), chunk, setup, onWait);
-        solItems = solItems.concat(items);
+      liveLog(`🔑 Answer key: solution split into ${solChunks.length} parts, ${poolSize(setup)} at a time`);
+      const solPart = async (chunk, i) => {
+        const label = `Key part ${i + 1}/${solChunks.length}: `;
+        const t0 = Date.now();
+        liveLog(`→ ${label}sent ${chunk.length.toLocaleString()} chars to ${setup.model}`);
+        try {
+          const items = await extractChunk((t) => solutionPrompt(test.type, n, t), chunk, setup, onWait, 0, label);
+          solItems = solItems.concat(items);
+          liveLog(`← ${label}${itemsSummary(items)} in ${((Date.now() - t0) / 1000).toFixed(1)}s`, 'ok');
+          return true;
+        } catch (e) {
+          liveLog(`⛔ ${label}failed: ${e.message.slice(0, 160)}`, 'error');
+          return false;
+        }
+      };
+      await runPool(solChunks, poolSize(setup), async (chunk, i) => {
+        if (!(await solPart(chunk, i))) solFailed.push(i);
         solDone++;
+        livePhase('key', solDone / solChunks.length);
         progress('key', `Extracting answer key and topics… ${solDone}/${solChunks.length} parts`, 'run');
       }, haveAll);
+      // One more try for failed parts, one at a time, unless we already have every answer.
+      for (const i of solFailed) {
+        if (haveAll()) break;
+        liveLog(`↻ Retrying key part ${i + 1} once more…`, 'warn');
+        await solPart(solChunks[i], i);
+      }
+      if (haveAll() && solDone < solChunks.length) liveLog(`⏭️ All ${n} answers found; skipped the remaining ${solChunks.length - solDone} parts`, 'ok');
+      livePhase('key', 1);
       const sol_ = mergeItems(solItems);
+      if (!Object.keys(sol_).length) throw new Error('The AI returned no answers for any part. See the log above; try again in a few minutes or pick another model.');
 
       // Manual keys (Answer Key pane) win; extracted keys fill the gaps.
       const keys = {};
@@ -697,14 +805,26 @@ DATA: ${JSON.stringify(compact)}`;
         };
         let qDone = 0;
         progress('qtext', `Reading question text for ${wanted.length} questions… 0/${qpChunks.length} parts`, 'run');
-        await runPool(qpChunks, poolSize(setup), async (chunk) => {
+        liveLog(`📝 Question text: QP split into ${qpChunks.length} parts`);
+        await runPool(qpChunks, poolSize(setup), async (chunk, i) => {
           const still = stillWanted();
           if (!still.length) return;
-          qItems = qItems.concat((await extractChunk((t) => questionPrompt(still, t), chunk, setup, onWait))
-            .filter((x) => still.includes(parseInt(x.q, 10))));
+          const label = `QP part ${i + 1}/${qpChunks.length}: `;
+          const t0 = Date.now();
+          liveLog(`→ ${label}looking for ${still.length} questions`);
+          try {
+            const got = (await extractChunk((t) => questionPrompt(still, t), chunk, setup, onWait, 0, label))
+              .filter((x) => still.includes(parseInt(x.q, 10)));
+            qItems = qItems.concat(got);
+            liveLog(`← ${label}${got.length} question texts in ${((Date.now() - t0) / 1000).toFixed(1)}s`, 'ok');
+          } catch (e) {
+            liveLog(`⛔ ${label}failed: ${e.message.slice(0, 160)} (those questions just won't have text)`, 'error');
+          }
           qDone++;
+          livePhase('qtext', qDone / qpChunks.length);
           progress('qtext', `Reading question text for ${wanted.length} questions… ${qDone}/${qpChunks.length} parts`, 'run');
         }, () => !stillWanted().length);
+        livePhase('qtext', 1);
         const qMap = mergeItems(qItems);
         questions.forEach((q) => {
           const m = qMap[q.q];
@@ -728,8 +848,11 @@ DATA: ${JSON.stringify(compact)}`;
         summary: null,
         questions,
       };
+      liveLog(`📊 Score ${scored.score}/${scored.total} · asking ${setup.model} for feedback…`);
       try {
-        analysis.summary = await llmJson(summaryPrompt(analysis), setup, onWait);
+        analysis.summary = await llmJson(summaryPrompt(analysis), setup, onWait, 'Feedback: ');
+        liveLog(`← Feedback: "${String(analysis.summary.headline || '').slice(0, 140)}"`, 'ok');
+        livePhase('summary', 1);
         progress('stats', 'Analysis and AI feedback ready.', 'done');
       } catch (e) {
         progress('stats', 'Analysis ready (AI feedback skipped: ' + e.message.slice(0, 80) + ').', 'warn');
@@ -737,6 +860,7 @@ DATA: ${JSON.stringify(compact)}`;
 
       // 5) Save to the vault (source of truth), then update this browser's copy of the test
       progress('save', `Saving to GitHub (${vaultRepo()})…`, 'run');
+      liveLog(`💾 Saving to GitHub (${vaultRepo()})…`);
       if (!qp.fromVault) await vaultPut(`${base}/qp.pdf`, bufToB64(await qp.file.arrayBuffer()), `${test.id}: question paper`);
       if (!sol.fromVault) await vaultPut(`${base}/solution.pdf`, bufToB64(await sol.file.arrayBuffer()), `${test.id}: answer key + solution`);
       await vaultPut(`${base}/analysis.json`, textToB64(JSON.stringify(analysis, null, 1)), `${test.id}: analysis + mistakes`);
@@ -748,6 +872,7 @@ DATA: ${JSON.stringify(compact)}`;
       cache.set(test.id, analysis);
       indexCache = index;
       progress('save', 'Saved to GitHub.', 'done');
+      liveLog('✅ Saved to GitHub', 'ok');
 
       const tests = P.pGetTests();
       const t = tests.find((x) => x.id === test.id);
@@ -763,9 +888,12 @@ DATA: ${JSON.stringify(compact)}`;
         P.pSaveTests(tests);
       }
       renderReport($id('pp-report'), analysis);
+      liveEnd(true, `Done in ${fmtClock(Date.now() - live.t0)}: ${scored.score}/${scored.total}`);
     } catch (e) {
       console.error(e);
       progress('fail', e.message, 'error');
+      liveLog(`⛔ Stopped: ${e.message}`, 'error');
+      liveEnd(false, 'Stopped: see the log');
     } finally {
       btn.disabled = false;
       steps = steps.filter((s) => s.id !== 'wait');
@@ -1050,6 +1178,7 @@ DATA: ${JSON.stringify(compact)}`;
           </details>
         </div></div>
       </div>
+      <div id="pp-live" class="pp-live" hidden></div>
       <div id="pp-progress" class="pp-progress"></div>
       <div id="pp-report"></div>
       <details class="pp-card pp-past" id="pp-past"><summary>📚 Past analyses (from GitHub)</summary><div id="pp-past-list" class="pp-muted">Open to load…</div></details>`;
