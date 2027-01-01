@@ -487,15 +487,20 @@
     const ok = (id) => list.some((m) => m.id === id);
     return ok(saved) ? saved : ok(ANALYSE_DEFAULT[provider]) ? ANALYSE_DEFAULT[provider] : (list[0] || {}).id;
   }
+  /** Fills both model pickers (Prelims bar at the top right + Analyse step 3) with the same choice. */
   function fillAnalyseModel() {
-    const sel = $id('pp-model');
-    if (!sel) return;
     const provider = currentProvider();
     const pick = analyseModelFor(provider);
-    sel.innerHTML = analyseModels(provider).map((m) =>
+    const html = analyseModels(provider).map((m) =>
       `<option value="${esc(m.id)}" ${m.id === pick ? 'selected' : ''}>${esc(m.name.replace(/\s*\(vision\)/i, ''))}${m.id === ANALYSE_DEFAULT[provider] ? ' · recommended' : ''}</option>`).join('');
+    ['pp-model', 'pp-top-model'].forEach((id) => { const sel = $id(id); if (sel) { sel.innerHTML = html; sel.value = pick; } });
     const label = $id('pp-model-provider');
     if (label) label.textContent = (PROVIDERS[provider] || {}).name || provider;
+  }
+
+  function setAnalyseModel(id) {
+    try { localStorage.setItem(ANALYSE_MODEL_KEY(currentProvider()), id); } catch { /* storage blocked */ }
+    fillAnalyseModel();
   }
 
   function llmSetup() {
@@ -1172,7 +1177,7 @@ DATA: ${JSON.stringify(compact)}`;
         </div></div>
         <div class="pp-card"><div class="pp-step-no">3</div><div class="pp-step-body">
           <div class="pp-model-row">
-            <label class="pp-model">AI model <span class="pp-muted">(<span id="pp-model-provider"></span>, change provider at the top right)</span>
+            <label class="pp-model">AI model <span class="pp-muted">(<span id="pp-model-provider"></span>; same as the picker at the top right)</span>
               <select id="pp-model" class="p-select"></select></label>
             <button class="p-btn p-btn-primary" id="pp-run">Run analysis →</button>
           </div>
@@ -1204,9 +1209,7 @@ DATA: ${JSON.stringify(compact)}`;
       });
     });
     fillAnalyseModel();
-    $id('pp-model').addEventListener('change', (e) => {
-      try { localStorage.setItem(ANALYSE_MODEL_KEY(currentProvider()), e.target.value); } catch { /* storage blocked */ }
-    });
+    $id('pp-model').addEventListener('change', (e) => setAnalyseModel(e.target.value));
     $id('pp-run').addEventListener('click', runPipeline);
     $id('pp-vault-input').addEventListener('change', (e) => {
       localStorage.setItem(VAULT_KEY, e.target.value.trim() || DEFAULT_VAULT);
@@ -1963,7 +1966,24 @@ DATA: ${JSON.stringify(compact)}`;
     document.querySelectorAll('.prelims-sub-btn[data-pane="mistakes"]').forEach((b) => b.addEventListener('click', () => renderMistakePane(false)));
     document.querySelectorAll('.prelims-sub-btn[data-pane="progress"]').forEach((b) => b.addEventListener('click', () => renderProgressPane(false)));
 
-    // Analyse: refresh its model list when the provider changes at the top right.
+    // Prelims bar (top right): replace the Mains model list ("All Vision Models", consensus…) with the
+    // Prelims model picker, defaulting to the recommended model for the chosen provider.
+    const mainsModelSel = $id('p-model-sel');
+    if (mainsModelSel && !$id('pp-top-model')) {
+      const top = document.createElement('select');
+      top.id = 'pp-top-model';
+      top.className = 'p-select';
+      top.title = 'AI model for Prelims (Analyse)';
+      mainsModelSel.insertAdjacentElement('afterend', top);
+      mainsModelSel.style.display = 'none';
+      top.addEventListener('change', () => setAnalyseModel(top.value));
+    }
+    fillAnalyseModel();
+    // index.html sets the Prelims provider from the Mains one a moment after load, without a change event.
+    setTimeout(fillAnalyseModel, 500);
+    setTimeout(fillAnalyseModel, 1500);
+    document.querySelectorAll('.top-tab-btn[data-top="prelims"]').forEach((b) => b.addEventListener('click', () => setTimeout(fillAnalyseModel, 0)));
+    // Refresh the model list when the provider changes.
     const provSel = $id('p-provider-sel');
     if (provSel) provSel.addEventListener('change', () => setTimeout(fillAnalyseModel, 0));
 

@@ -314,3 +314,6 @@ button.pp-weak-item:hover { outline: 2px solid var(--danger); }
 .pp-live-model { margin-left: auto; font-size: 12px; font-weight: 600; color: var(--primary); background: var(--primary-soft); padding: 3px 10px; border-radius: 999px; }
 .pp-live-model:empty { display: none; }
 .pp-live-model + .pp-live-time { margin-left: 8px; }
+/* Prelims bar: provider + model pickers wide enough to read */
+#p-provider-sel { min-width: 120px; }
+#pp-top-model { min-width: 210px; max-width: 260px; }
