@@ -338,16 +338,34 @@
   }
   const textToB64 = (t) => bufToB64(new TextEncoder().encode(t));
 
+  /**
+   * Current sha of a file (needed to overwrite it), or null if it doesn't exist. Files over 1 MB (PDFs) aren't
+   * returned by the default contents call, so this asks for the "object" form and, failing that, reads the sha
+   * from the parent folder's listing.
+   */
+  async function vaultSha(path) {
+    const res = await gh(path, { headers: { Accept: 'application/vnd.github.object+json' } });
+    if (res.ok) { const j = await res.json(); if (j && j.sha) return j.sha; }
+    else if (res.status === 404) return null;
+    const slash = path.lastIndexOf('/');
+    const dir = slash > 0 ? path.slice(0, slash) : '';
+    const name = path.slice(slash + 1);
+    const list = await gh(dir);
+    if (list.status === 404) return null;
+    if (!list.ok) throw await ghError(list);
+    const entry = ((await list.json()) || []).find((f) => f.name === name);
+    return entry ? entry.sha : null;
+  }
+
   async function vaultPut(path, base64, message) {
-    const head = await gh(path);
-    let sha;
-    if (head.ok) sha = (await head.json()).sha;
-    else if (head.status !== 404) throw await ghError(head);
-    const res = await gh(path, {
+    const put = (sha) => gh(path, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ message, content: base64, ...(sha ? { sha } : {}) }),
     });
+    let res = await put(await vaultSha(path));
+    // 409/422: the file changed or already exists ("sha wasn't supplied"); fetch the sha again and retry once.
+    if (res.status === 409 || res.status === 422) res = await put(await vaultSha(path));
     if (!res.ok) throw await ghError(res);
   }
 
@@ -486,6 +504,7 @@
 
   // Exposed for tests only.
   window.PrelimsPipelineCore.runScheduled = runScheduled;
+  window.PrelimsPipelineCore.vaultPut = vaultPut;
   // Used by the Mains evaluator in index.html.
   window.PrelimsVault = { saveMainsEvaluation, syncMainsHistory, openVaultFile, repo: vaultRepo };
 
@@ -611,6 +630,8 @@
 
   /** Last model that answered successfully in this run; single calls (feedback) use it instead of a used-up main model. */
   let lastGoodModel = null;
+  /** Provider/key/model of the last successful call (may be OpenRouter after a fallback). */
+  let lastGood = null;
 
   async function llmJson(prompt, setup, onWait, label = '', llmOpts = {}) {
     for (let attempt = 0; ; attempt++) {
@@ -621,10 +642,13 @@
         // Out of quota for today / retired: switch to a model that works instead of waiting.
         if (isDailyQuota(e) || isModelGone(e) || (e.isRateLimit && attempt >= 1)) {
           if (isDailyQuota(e)) markQuotaOut(setup.model); else if (isModelGone(e)) markGone(setup.model);
-          const alt = [lastGoodModel, ...helperCandidates(setup, [setup.model])].find((m) => m && m !== setup.model && !quotaOut(m) && !goneModels.has(m));
+          const sameProv = [lastGoodModel, ...helperCandidates(setup, [setup.model])].find((m) => m && m !== setup.model && !quotaOut(m) && !goneModels.has(m));
+          const alt = lastGood && lastGood.model !== setup.model ? lastGood
+            : sameProv ? { provider: setup.provider, key: setup.key, model: sameProv }
+            : openRouterFreeLanes([setup.model])[0];
           if (alt) {
-            liveLog(`🔀 ${label}${setup.model} can't answer now; using ${alt}`, 'warn');
-            setup = { ...setup, model: alt };
+            liveLog(`🔀 ${label}${setup.model} can't answer now; using ${alt.model}`, 'warn');
+            setup = { ...setup, ...alt };
             continue;
           }
         }
@@ -677,6 +701,26 @@
   const isModelGone = (e) => /API error 404|no longer available|not found|decommission|deprecated|is unavailable on|not supported for|does not exist/i.test((e && e.message) || '');
 
   /** Possible helper models for this provider, best first, skipping ones your key can't use or has used up. */
+  /**
+   * When the chosen provider has no working model left, continue on OpenRouter's free models (":free"), if an
+   * OpenRouter key is saved in Settings. Free models allow about 20 requests a minute and 50 a day.
+   */
+  const OPENROUTER_FREE_PREFERRED = ['google/gemini-2.0-flash-exp:free', 'meta-llama/llama-3.3-70b-instruct:free', 'qwen/qwen-2.5-72b-instruct:free', 'deepseek/deepseek-r1:free'];
+  function openRouterFreeLanes(exclude = []) {
+    const cfg = PROVIDERS.openrouter;
+    const key = cfg ? localStorage.getItem(cfg.storageKey) || '' : '';
+    if (!key) return [];
+    const ids = [...new Set([...OPENROUTER_FREE_PREFERRED, ...allModelOptions('openrouter').map((o) => o.id)])]
+      .filter((id) => /:free$/.test(id) && !/image|vision-only|audio/i.test(id) && !exclude.includes(id) && !goneModels.has(id) && !quotaOut(id));
+    return ids.map((model) => ({ provider: 'openrouter', key, model }));
+  }
+  /** Next lane to bring in: another model of the same provider, else an OpenRouter free model. */
+  function nextLane(setup, exclude) {
+    const same = helperCandidates(setup, exclude)[0];
+    if (same) return { provider: setup.provider, key: setup.key, model: same };
+    return setup.provider === 'openrouter' && !/:free$/.test(setup.model) ? null : openRouterFreeLanes(exclude)[0] || null;
+  }
+
   function helperCandidates(setup, exclude = []) {
     const options = allModelOptions(setup.provider).map((o) => o.id).filter((id) => !id.startsWith('__'));
     const available = new Set(options);
@@ -710,7 +754,18 @@
   function runScheduled(items, setup, work, opts = {}) {
     const start = LANE_START[setup.provider] || 2;
     const max = LANE_MAX[setup.provider] || 4;
-    const lanes = laneModels(setup).map((model) => ({ model, inFlight: 0, limit: start, cooldown: 0, strikes: 0, off: false }));
+    // Pacing: free tiers count requests per minute, so space out request starts per model instead of bursting
+    // and then waiting 60 s (Gemini free ≈ 15/min, OpenRouter free 20/min, Groq ≈ 30/min).
+    const gapFor = (l) => (l.provider === 'gemini' ? 4200 : l.provider === 'openrouter' && /:free$/.test(l.model) ? 3200 : l.provider === 'groq' ? 2100 : 0);
+    const mkLane = (l) => ({ provider: l.provider, key: l.key, model: l.model, inFlight: 0, limit: l.provider === 'openrouter' && /:free$/.test(l.model) ? 1 : start, cooldown: 0, strikes: 0, off: false, nextStart: 0, gap: gapFor(l) });
+    const lanes = laneModels(setup).map((model) => mkLane({ provider: setup.provider, key: setup.key, model }));
+    const addNextLane = () => {
+      const n = nextLane(setup, lanes.map((l) => l.model));
+      if (!n) return null;
+      lanes.push(mkLane(n));
+      if (n.provider !== setup.provider) liveLog(`🔁 ${(PROVIDERS[setup.provider] || {}).name || setup.provider} has no working model left; continuing on OpenRouter free model ${n.model}`, 'warn');
+      return n;
+    };
     const giveUpQueue = (why) => {
       while (queue.length) {
         const j = queue.shift();
@@ -726,28 +781,30 @@
       const pump = () => {
         clearTimeout(timer);
         if (opts.stop && opts.stop()) queue.length = 0;
-        if (queue.length && !lanes.some((l) => !l.off)) giveUpQueue('No working model left for this run (see the messages above). Pick another model at the top right and run again.');
+        if (queue.length && !lanes.some((l) => !l.off)) giveUpQueue('No working model left for this run (see the messages above). Save an OpenRouter key in Settings (runs then continue on its free models automatically), or try again after 1:30 pm IST.');
         if (!queue.length && !active) { resolve(failed); return; }
         const now = Date.now();
         while (queue.length) {
-          const free = lanes.filter((l) => !l.off && l.cooldown <= now && l.inFlight < Math.floor(l.limit)).sort((a, b) => a.inFlight - b.inFlight);
+          const free = lanes.filter((l) => !l.off && l.cooldown <= now && (l.nextStart || 0) <= now && l.inFlight < Math.floor(l.limit)).sort((a, b) => a.inFlight - b.inFlight);
           if (!free.length) break;
           const job = queue.shift();
           // Prefer a model this part hasn't already failed on.
           const lane = free.find((l) => !(job.avoid || []).includes(l.model)) || free[0];
           lane.inFlight++;
+          lane.nextStart = now + (lane.gap || 0);
           active++;
           run(job, lane);
         }
         if (queue.length) {
-          const nextFree = Math.min(...lanes.filter((l) => !l.off).map((l) => l.cooldown)) - now;
+          const nextFree = Math.min(...lanes.filter((l) => !l.off).map((l) => Math.max(l.cooldown, l.nextStart || 0))) - now;
           timer = setTimeout(pump, Math.max(300, Math.min(nextFree, 5000)));
         }
       };
       const run = async (job, lane) => {
         try {
-          await work(job.item, job.i, { ...setup, model: lane.model });
+          await work(job.item, job.i, { ...setup, provider: lane.provider, key: lane.key, model: lane.model });
           lastGoodModel = lane.model;
+          lastGood = { provider: lane.provider, key: lane.key, model: lane.model };
           lane.limit = Math.min(max, lane.limit + 0.5);
           lane.strikes = 0;
         } catch (e) {
@@ -759,8 +816,7 @@
               lane.off = true;
               liveLog(`🚫 ${lane.model} keeps returning empty answers for parts that have questions; not using it for this run`, 'warn');
             } else if (!lanes.some((l) => l !== lane && !l.off)) {
-              const next = helperCandidates(setup, lanes.map((l) => l.model))[0];
-              if (next) lanes.push({ model: next, inFlight: 0, limit: start, cooldown: 0, strikes: 0, off: false });
+              addNextLane();
             }
             if (job.tries <= 3) {
               liveLog(`↻ ${opts.name || 'part'} ${job.i + 1}: ${lane.model} found nothing; trying another model`, 'warn');
@@ -777,8 +833,7 @@
             if (!lane.off) {
               lane.off = true;
               if (isDailyQuota(e)) markQuotaOut(lane.model); else markGone(lane.model);
-              const next = helperCandidates(setup, lanes.map((l) => l.model))[0];
-              if (next) lanes.push({ model: next, inFlight: 0, limit: start, cooldown: 0, strikes: 0, off: false });
+              addNextLane();
               const left = lanes.filter((l) => !l.off).map((l) => l.model);
               const why = isDailyQuota(e)
                 ? "used up today's free quota (resets at midnight Pacific time, about 1:30 pm IST)"
@@ -802,8 +857,7 @@
               // Limited 3 times in a row: its quota is probably used up. Bring in the next model of this provider
               // (e.g. a Flash-Lite) if no other model is working, then stop using this one.
               if (!lanes.some((l) => l !== lane && !l.off)) {
-                const next = helperCandidates(setup, lanes.map((l) => l.model))[0];
-                if (next) lanes.push({ model: next, inFlight: 0, limit: start, cooldown: 0, strikes: 0, off: false });
+                addNextLane();
               }
               if (lanes.some((l) => l !== lane && !l.off)) {
                 lane.off = true; // for this run only (it may just be the per-minute limit)
@@ -1026,6 +1080,7 @@ DATA: ${JSON.stringify(compact)}`;
     const onWait = (s) => progress('wait', `AI provider busy or rate limiting: waiting ${s}s, then continuing…`, 'warn');
     liveStart(`Analysing ${test.name}…`);
     lastGoodModel = null;
+    lastGood = null;
     try {
       const setup = llmSetup();
       const n = P.qCount(test.type, test.numQ);
@@ -1205,7 +1260,7 @@ DATA: ${JSON.stringify(compact)}`;
       };
       liveLog(`📊 Score ${scored.score}/${scored.total} · asking ${lastGoodModel || setup.model} for feedback…`);
       try {
-        analysis.summary = await llmJson(summaryPrompt(analysis), { ...setup, model: lastGoodModel || setup.model }, onWait, 'Feedback: ');
+        analysis.summary = await llmJson(summaryPrompt(analysis), { ...setup, ...(lastGood || {}) }, onWait, 'Feedback: ');
         liveLog(`← Feedback (${lastGoodModel || setup.model}): "${String(analysis.summary.headline || '').slice(0, 140)}"`, 'ok');
         livePhase('summary', 1);
         progress('stats', 'Analysis and AI feedback ready.', 'done');
@@ -1213,21 +1268,44 @@ DATA: ${JSON.stringify(compact)}`;
         progress('stats', 'Analysis ready (AI feedback skipped: ' + e.message.slice(0, 80) + ').', 'warn');
       }
 
-      // 5) Save to the vault (source of truth), then update this browser's copy of the test
-      progress('save', `Saving to GitHub (${vaultRepo()})…`, 'run');
-      liveLog(`💾 Saving to GitHub (${vaultRepo()})…`);
-      if (!qp.fromVault) await vaultPut(`${base}/qp.pdf`, bufToB64(await qp.file.arrayBuffer()), `${test.id}: question paper`);
-      if (!sol.fromVault) await vaultPut(`${base}/solution.pdf`, bufToB64(await sol.file.arrayBuffer()), `${test.id}: answer key + solution`);
-      await vaultPut(`${base}/analysis.json`, textToB64(JSON.stringify(analysis, null, 1)), `${test.id}: analysis + mistakes`);
-      const index = (await vaultGetJson('index.json')) || [];
-      const entry = indexEntry(analysis);
-      const at = index.findIndex((x) => x.testId === test.id);
-      if (at >= 0) index[at] = entry; else index.push(entry);
-      await vaultPut('index.json', textToB64(JSON.stringify(index, null, 1)), `index: ${test.id}`);
-      cache.set(test.id, analysis);
-      indexCache = index;
-      progress('save', 'Saved to GitHub.', 'done');
-      liveLog('✅ Saved to GitHub', 'ok');
+      // 5) Show the result straight away, then save to the vault. The analysis is saved first (it's what matters);
+      // a PDF that fails to upload is only a warning. If saving fails, a Retry button saves the same result again
+      // (no need to re-run the AI).
+      renderReport($id('pp-report'), analysis);
+      const saveAll = async () => {
+        progress('save', `Saving to GitHub (${vaultRepo()})…`, 'run');
+        liveLog(`💾 Saving to GitHub (${vaultRepo()})…`);
+        await vaultPut(`${base}/analysis.json`, textToB64(JSON.stringify(analysis, null, 1)), `${test.id}: analysis + mistakes`);
+        const index = (await vaultGetJson('index.json')) || [];
+        const entry = indexEntry(analysis);
+        const at = index.findIndex((x) => x.testId === test.id);
+        if (at >= 0) index[at] = entry; else index.push(entry);
+        await vaultPut('index.json', textToB64(JSON.stringify(index, null, 1)), `index: ${test.id}`);
+        cache.set(test.id, analysis);
+        indexCache = index;
+        for (const [f, path, label] of [[qp, `${base}/qp.pdf`, 'question paper'], [sol, `${base}/solution.pdf`, 'answer key + solution']]) {
+          if (f.fromVault) continue;
+          try { await vaultPut(path, bufToB64(await f.file.arrayBuffer()), `${test.id}: ${label}`); }
+          catch (err) { liveLog(`⚠️ Couldn't upload the ${label} PDF (${err.message.slice(0, 100)}); the analysis is saved.`, 'warn'); }
+        }
+        progress('save', 'Saved to GitHub.', 'done');
+        liveLog('✅ Saved to GitHub', 'ok');
+      };
+      try {
+        await saveAll();
+      } catch (err) {
+        liveLog(`⛔ Saving to GitHub failed: ${err.message}. Your analysis is still on screen; tap "Retry saving".`, 'error');
+        progress('save', `Not saved to GitHub: ${err.message}`, 'error');
+        const retry = document.createElement('button');
+        retry.className = 'p-btn p-btn-primary';
+        retry.textContent = '↻ Retry saving to GitHub';
+        retry.addEventListener('click', async () => {
+          retry.disabled = true;
+          try { await saveAll(); retry.remove(); } catch (e2) { liveLog(`⛔ Still not saved: ${e2.message}`, 'error'); retry.disabled = false; }
+        });
+        const prog = $id('pp-progress');
+        if (prog) prog.appendChild(retry);
+      }
 
       const tests = P.pGetTests();
       const t = tests.find((x) => x.id === test.id);
@@ -1242,7 +1320,6 @@ DATA: ${JSON.stringify(compact)}`;
         t.vaultAnalysis = `${base}/analysis.json`;
         P.pSaveTests(tests);
       }
-      renderReport($id('pp-report'), analysis);
       liveEnd(true, `Done in ${fmtClock(Date.now() - live.t0)}: ${scored.score}/${scored.total}`);
     } catch (e) {
       console.error(e);
