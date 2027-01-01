@@ -294,7 +294,12 @@
       const endN = i + 1 < found.length ? found[i + 1].at : N.length;
       const s0 = map[f.at];
       const e0 = endN < map.length ? map[endN] : fullText.length;
-      out[f.q] = fullText.slice(s0, Math.min(e0, s0 + maxLen)).trim();
+      let block = fullText.slice(s0, Math.min(e0, s0 + maxLen));
+      // If the next question's marker wasn't found, stop at a line that starts the next question number anyway.
+      const next = new RegExp(`\\n\\s*(?:Q(?:uestion)?\\s*\\.?\\s*)?${f.q + 1}\\s*[).:]`, 'i');
+      const m = next.exec(block.slice(20));
+      if (m) block = block.slice(0, 20 + m.index);
+      out[f.q] = block.trim();
     });
     return out;
   }
