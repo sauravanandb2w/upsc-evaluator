@@ -3,7 +3,10 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>UPSC Mains AI Evaluator</title>
+<title>UPSC Evaluator</title>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='80' font-size='80'%3E%F0%9F%93%9D%3C/text%3E%3C/svg%3E" />
 <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.js"></script>
@@ -792,12 +795,16 @@
 </head>
 <body>
 <div class="container">
-  <header>
-    <div>
-      <h1>📝 UPSC Evaluator</h1>
-      <div class="subtitle">Multi-model · Vision · Prelims + Mains</div>
+  <header class="app-header">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">📝</div>
+      <div>
+        <h1>UPSC Evaluator</h1>
+        <div class="subtitle">Prelims tests · Mains answers · Mistake Book · Progress</div>
+      </div>
     </div>
     <div class="header-right">
+      <a class="hdr-link" href="https://manthan-declutter.netlify.app/" target="_blank" rel="noopener" title="Open Manthan, your knowledge graph">🧠 Manthan <span aria-hidden="true">↗</span></a>
       <button class="theme-toggle" id="themeToggle" title="Toggle theme">🌙</button>
       <button class="nav-btn" data-view="settings" id="settings-global-btn" style="padding:6px 12px;font-size:13px;">⚙️</button>
     </div>

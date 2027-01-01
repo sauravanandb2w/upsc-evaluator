@@ -1746,6 +1746,13 @@ DATA: ${JSON.stringify(compact)}`;
 
   function init() {
     initNotes(); // works on every screen, even if the prelims module is missing
+    // Section colours (ui-refresh.css): body[data-section] follows the active top tab.
+    const syncSection = () => {
+      const active = document.querySelector('.top-tab-btn.active');
+      document.body.dataset.section = (active && active.dataset.top) || 'prelims';
+    };
+    document.querySelectorAll('.top-tab-btn').forEach((b) => b.addEventListener('click', () => setTimeout(syncSection, 0)));
+    syncSection();
     if (!api()) { console.warn('PrelimsAPI missing: prelims-pipeline.js loaded before index.html main script?'); return; }
     document.querySelectorAll('.prelims-sub-btn[data-pane="analyse"]').forEach((b) => b.addEventListener('click', renderAnalysePane));
     document.querySelectorAll('.prelims-sub-btn[data-pane="mistakes"]').forEach((b) => b.addEventListener('click', () => renderMistakePane(false)));
