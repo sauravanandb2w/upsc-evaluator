@@ -1023,7 +1023,7 @@ DATA: ${JSON.stringify(compact)}`;
           if (m && m.question) { q.question = m.question; q.options = m.options || null; }
         });
         const noText = wanted.filter((q) => !(qMap[q] && qMap[q].question));
-        progress('qtext', `Question text found for ${wanted.length - noText.length}/${wanted.length} mistakes.`, noText.length ? 'warn' : 'done');
+        progress('qtext', `Question text found for ${wanted.length - noText.length}/${wanted.length} questions.`, noText.length ? 'warn' : 'done');
       }
 
       // 3b) "Where you lacked": one or two lines per question you got wrong, were unsure about, or left.
@@ -1208,6 +1208,28 @@ DATA: ${JSON.stringify(compact)}`;
   const tagChips = (q) => q.tags.map((t) => `<span class="tag-chip tag-${esc(t)}">${esc(t === 'T' && q.trickRef ? 'T:' + q.trickRef : t)}</span>`).join('');
   const bar = (p, cls) => `<span class="pp-bar"><span class="${cls}" style="width:${Math.max(0, Math.min(100, p))}%"></span></span>`;
 
+  /** Report: every question of the test, colour-coded by category, with answers, key point, lacked note, exact solution. */
+  function questionList(a) {
+    const qs = (a.questions || []).filter((q) => q.bucket !== 'nokey');
+    if (!qs.length) return '';
+    const order = ['wrong', 'overconfident', 'lucky', 'unmarked', 'left', 'solid'];
+    const chips = [['', `All ${qs.length}`], ...order.map((b) => [b, `${BUCKETS[b].icon} ${BUCKETS[b].label} ${qs.filter((q) => q.bucket === b).length}`])]
+      .filter(([b], i) => i === 0 || qs.some((q) => q.bucket === b))
+      .map(([b, label]) => `<button class="pp-chip pp-cat ${b ? 'pp-b-' + b : ''} ${b === '' ? 'active' : ''}" data-qf="${b}">${esc(label)}</button>`).join('');
+    const rows = qs.slice().sort((x, y) => x.q - y.q).map((x) => {
+      const item = { ...x, testName: a.name, testDate: a.date };
+      return `<details class="pp-qrow pp-qrow-${x.bucket}" data-bucket="${x.bucket}">
+        <summary><span class="pp-qn">Q${x.q}</span><span class="pp-bucket pp-b-${x.bucket}">${BUCKETS[x.bucket].icon} ${BUCKETS[x.bucket].label}</span>
+          <span class="pp-qans">${x.response ? `<b class="${x.response === x.key ? 'pp-pos' : 'pp-neg'}">${esc(x.response)}</b>` : '<span class="pp-muted">—</span>'} → <b class="pp-pos">${esc(x.key)}</b></span>
+          ${tagChips(x)}<span class="pp-qsubj">${esc(x.subject || '')}${x.theme ? ' › ' + esc(x.theme) : ''}</span>
+          <span class="pp-qline">${esc(x.lacked || x.explanation || '')}</span></summary>
+        <div class="pp-qbody">${qBody(item)}</div>
+      </details>`;
+    }).join('');
+    return `<div class="pp-card pp-qlist-wrap" data-f=""><b>All ${qs.length} questions</b> <span class="pp-muted">tap a row for the question, where you lacked and the exact solution</span>
+      <div class="pp-cats" style="margin-top:8px;">${chips}</div><div class="pp-qlist">${rows}</div></div>`;
+  }
+
   function renderReport(el, a) {
     const s = a.stats;
     const o = s.overall;
@@ -1267,6 +1289,7 @@ DATA: ${JSON.stringify(compact)}`;
           <table class="pp-table"><tr><th>Subject</th><th>Att./Total</th><th>Accuracy</th><th>Net</th><th>❌</th><th>⚠️</th><th>🍀</th><th>⬜</th></tr>${subjRows}</table></div>
         ${s.weakTopics.length ? `<div class="pp-card"><b>Weak topics</b><div class="pp-weak">${s.weakTopics.map((t) =>
           `<span class="pp-weak-item">${esc(t.label)} <em>${[t.wrong && `❌${t.wrong}`, t.overconfident && `⚠️${t.overconfident}`, t.lucky && `🍀${t.lucky}`, t.left && `⬜${t.left}`].filter(Boolean).join(' ')}</em></span>`).join('')}</div></div>` : ''}
+        ${questionList(a)}
         <div class="pp-muted pp-foot">Generated ${esc(new Date(a.generatedAt).toLocaleString())} with ${esc(a.model)} · saved in ${esc(vaultRepo())}/tests/${esc(a.testId)}/</div>
       </div>`;
   }
@@ -1455,7 +1478,7 @@ DATA: ${JSON.stringify(compact)}`;
   // =====================================================================
   const cache = new Map();
   let indexCache = null;
-  const mb = { test: '', bucket: '', subject: '', theme: '', reason: '', q: '' };
+  const mb = { test: '', bucket: '', subject: '', theme: '', tag: '', reason: '', rev: '', sort: 'subject', q: '' };
 
   async function loadIndex(force) {
     if (!indexCache || force) indexCache = (await vaultGetJson('index.json')) || [];
@@ -1602,77 +1625,127 @@ DATA: ${JSON.stringify(compact)}`;
     row.classList.remove('open');
   }
 
+  /** "B · 2 only" (option letter + its text when we have it). */
+  function optLabel(x, letter) {
+    if (!letter) return '—';
+    const t = x.options && x.options[letter];
+    return t ? `${letter} · ${String(t).length > 90 ? String(t).slice(0, 88) + '…' : t}` : letter;
+  }
+  /** Your answer vs correct answer, coloured. */
+  function answerLine(x) {
+    const mine = x.response
+      ? `<b class="${x.response === x.key ? 'pp-pos' : 'pp-neg'}">${esc(optLabel(x, x.response))}</b>`
+      : '<b class="pp-muted">not attempted</b>';
+    return `<div class="pp-manswer"><span>Your answer: ${mine}</span><span>✅ Correct: <b class="pp-pos">${esc(optLabel(x, x.key))}</b></span></div>`;
+  }
+  /** Shared body for Mistake Book cards and the report's question list. */
+  function qBody(x, { withQuestion = true } = {}) {
+    const opts = withQuestion && x.options && typeof x.options === 'object'
+      ? `<ol class="pp-opts">${['A', 'B', 'C', 'D'].filter((k) => x.options[k]).map((k) => {
+          const cls = k === x.key ? 'pp-opt-key' : k === x.response ? 'pp-opt-mine' : '';
+          const mark = k === x.key ? ' ✓ correct' : k === x.response ? ' ✗ your answer' : '';
+          return `<li class="${cls}"><b>${k}.</b> ${esc(x.options[k])}<em>${mark}</em></li>`;
+        }).join('')}</ol>` : '';
+    return `${withQuestion && x.question ? `<div class="pp-mquestion">${esc(x.question)}</div>` : ''}
+      ${opts}
+      ${answerLine(x)}
+      ${x.explanation ? `<div class="pp-keypoint">💡 ${esc(x.explanation)}</div>` : ''}
+      ${lackedBox(x)}
+      ${x.solutionText ? solutionBox(x) : ''}`;
+  }
+
+  const REV_FILTERS = { due: 'Due today', new: 'Not revised yet', learning: 'In progress', mastered: 'Mastered 🏆' };
+  const TAG_FILTERS = { E3: 'E3 · Sure', E2: 'E2 · 50:50', E1: 'E1 · 1 of 3', E0: 'E0 · Pure guess', untagged: 'No tag', T: 'Used a trick (T)', R: 'Revised answer (R)' };
+  const SORTS = { subject: 'Group by subject', test: 'By test, question order', newest: 'Newest test first' };
+
   function drawMistakes(el, analyses) {
     const all = bookItems(analyses);
     updateDueBadge(all);
     const today = todayStr();
-    const inTest = all.filter((x) => !mb.test || x.testId === mb.test);
-    // "All" = things to learn from; E3 + correct appears only under its own chip.
-    const inBucket = inTest.filter((x) => (mb.bucket ? x.bucket === mb.bucket : revisable(x)));
-    const mistakeCount = all.filter(revisable).length;
-    const inSubject = inBucket.filter((x) => !mb.subject || x.subject === mb.subject);
-    const inTheme = inSubject.filter((x) => !mb.theme || x.theme === mb.theme);
-    const needle = mb.q.trim().toLowerCase();
     const reasonOf = (x) => itemOf(x).reason || 'none';
-    const shown = inTheme.filter((x) => (!mb.reason || reasonOf(x) === mb.reason)
-      && (!needle || `${x.question} ${x.topic} ${x.explanation} ${x.theme}`.toLowerCase().includes(needle)));
+    const revOf = (x) => {
+      const it = itemOf(x);
+      if (isDue(it, today)) return it.reviews ? 'due' : 'new';
+      return (it.box || 0) >= 4 ? 'mastered' : 'learning';
+    };
+    const tagMatch = (x, t) => (t === 'T' || t === 'R' ? x.tags.includes(t) : levelOf(x.tags) === t);
+    const needle = mb.q.trim().toLowerCase();
+
+    // Each filter narrows the list; dropdown counts use every OTHER filter, so numbers stay meaningful.
+    const pass = (x, skip) =>
+      (skip === 'test' || !mb.test || x.testId === mb.test)
+      && (skip === 'bucket' || (mb.bucket === 'all' ? true : mb.bucket ? x.bucket === mb.bucket : revisable(x)))
+      && (skip === 'subject' || !mb.subject || x.subject === mb.subject)
+      && (skip === 'theme' || !mb.theme || x.theme === mb.theme)
+      && (skip === 'tag' || !mb.tag || tagMatch(x, mb.tag))
+      && (skip === 'reason' || !mb.reason || reasonOf(x) === mb.reason)
+      && (skip === 'rev' || !mb.rev || (revisable(x) && revOf(x) === mb.rev))
+      && (!needle || `${x.question} ${x.topic} ${x.explanation} ${x.theme} ${x.lacked || ''} ${x.solutionText || ''}`.toLowerCase().includes(needle));
+    const shown = all.filter((x) => pass(x));
     const dueShown = shown.filter((x) => revisable(x) && isDue(itemOf(x), today));
+    const mistakeCount = all.filter(revisable).length;
 
-    const testOpts = analyses.slice().sort((a, b) => new Date(b.date) - new Date(a.date)).map((a) => ({
-      v: a.testId, label: `${a.series ? a.series + ' · ' : ''}${a.name} (${a.date})`, n: all.filter((x) => x.testId === a.testId && revisable(x)).length,
-    }));
-    const bucketOpts = BOOK_BUCKETS.map((b) => ({ v: b, label: `${BUCKETS[b].icon} ${BUCKETS[b].label}`, n: inTest.filter((x) => x.bucket === b).length, cls: 'pp-b-' + b })).filter((o) => o.n);
-    const subjOpts = countBy(inBucket, (x) => x.subject).map(([v, n]) => ({ v, label: v, n, cls: 'pp-tone-' + toneOf(v) }));
-    const themeOpts = mb.subject ? countBy(inSubject, (x) => x.theme).map(([v, n]) => ({ v, label: v, n })) : [];
-    const reasonOpts = [...Object.entries(REASONS).map(([id, r]) => ({ v: id, label: `${r.icon} ${r.short}`, n: inTheme.filter((x) => reasonOf(x) === id).length })),
-      { v: 'none', label: 'No reason yet', n: inTheme.filter((x) => reasonOf(x) === 'none').length }].filter((o) => o.n);
+    const opt = (v, label, n, cur) => `<option value="${esc(v)}" ${cur === v ? 'selected' : ''}>${esc(label)}${n === undefined ? '' : ` (${n})`}</option>`;
+    const count = (skip, fn) => all.filter((x) => pass(x, skip) && fn(x)).length;
+    const testSel = `<option value="">All tests (${count('test', () => true)})</option>` + analyses.slice()
+      .sort((a, b) => String(b.date).localeCompare(String(a.date)))
+      .map((a) => opt(a.testId, `${a.series ? a.series + ' · ' : ''}${a.name} · ${a.date}`, count('test', (x) => x.testId === a.testId), mb.test)).join('');
+    const subjects = countBy(all.filter((x) => pass(x, 'subject')), (x) => x.subject);
+    const subjSel = `<option value="">All subjects</option>` + subjects.map(([v, n]) => opt(v, v, n, mb.subject)).join('');
+    const themes = mb.subject ? countBy(all.filter((x) => pass(x, 'theme')), (x) => x.theme) : [];
+    const themeSel = `<option value="">${mb.subject ? 'All themes' : 'Pick a subject first'}</option>` + themes.map(([v, n]) => opt(v, v, n, mb.theme)).join('');
+    const tagSel = `<option value="">Any confidence</option>` + Object.entries(TAG_FILTERS).map(([v, l]) => opt(v, l, count('tag', (x) => tagMatch(x, v)), mb.tag)).join('');
+    const reasonSel = `<option value="">Any reason</option>` + Object.entries(REASONS).map(([v, r]) => opt(v, `${r.icon} ${r.short}`, count('reason', (x) => reasonOf(x) === v), mb.reason)).join('')
+      + opt('none', 'No reason yet', count('reason', (x) => reasonOf(x) === 'none'), mb.reason);
+    const revSel = `<option value="">Any revision status</option>` + Object.entries(REV_FILTERS).map(([v, l]) => opt(v, l, count('rev', (x) => revisable(x) && revOf(x) === v), mb.rev)).join('');
+    const sortSel = Object.entries(SORTS).map(([v, l]) => `<option value="${v}" ${mb.sort === v ? 'selected' : ''}>${l}</option>`).join('');
 
-    // Group: subject → theme, biggest groups first
-    const countIn = (themes) => [...themes.values()].reduce((n, l) => n + l.length, 0);
-    const groups = new Map();
-    shown.forEach((x) => {
-      if (!groups.has(x.subject)) groups.set(x.subject, new Map());
-      const g = groups.get(x.subject);
-      if (!g.has(x.theme)) g.set(x.theme, []);
-      g.get(x.theme).push(x);
-    });
+    // Colour category chips (the same colours as the card badges and "where you lacked" boxes)
+    const catChips = [['', '📚 All mistakes', all.filter((x) => pass(x, 'bucket') && revisable(x)).length],
+      ...BOOK_BUCKETS.map((b) => [b, `${BUCKETS[b].icon} ${BUCKETS[b].label}`, count('bucket', (x) => x.bucket === b)]),
+      ['all', '🗂️ Every question', all.filter((x) => pass(x, 'bucket')).length]]
+      .map(([v, label, n]) => `<button class="pp-chip pp-cat ${v && v !== 'all' ? 'pp-b-' + v : ''} ${mb.bucket === v ? 'active' : ''}" data-f="bucket" data-v="${v}">${label} <span>${n}</span></button>`).join('');
+    const activeFilters = ['test', 'subject', 'theme', 'tag', 'reason', 'rev', 'q'].filter((k) => mb[k]).length + (mb.bucket ? 1 : 0);
 
     const card = (x) => {
-      const opts = x.options && typeof x.options === 'object'
-        ? `<ol class="pp-opts">${['A', 'B', 'C', 'D'].filter((k) => x.options[k]).map((k) => {
-            const cls = k === x.key ? 'pp-opt-key' : k === x.response ? 'pp-opt-mine' : '';
-            const mark = k === x.key ? ' ✓' : k === x.response ? ' ✗ your answer' : '';
-            return `<li class="${cls}"><b>${k}.</b> ${esc(x.options[k])}<em>${mark}</em></li>`;
-          }).join('')}</ol>`
-        : '';
-      // Reasons apply to answers you gave; a question you left has nothing to diagnose.
       const why = revisable(x) && x.bucket !== 'left' ? reasonChips(x) : '';
       const head = `<header><span class="pp-bucket pp-b-${x.bucket}" title="${esc(BUCKETS[x.bucket].hint)}">${BUCKETS[x.bucket].icon} ${BUCKETS[x.bucket].label}</span>
-          <span class="pp-mq">Q${x.q}</span>${tagChips(x)}<span class="pp-mtest">${esc(x.testName)} · ${esc(x.testDate)}</span></header>`;
-      if (!x.question) {
-        // No question text (synced without PDFs, or not found): compact card.
-        return `<article class="pp-mcard pp-mcard-compact pp-tone-${toneOf(x.subject)}">${head}
-          <div class="pp-manswer">Your answer: <b class="${x.response && x.response !== x.key ? 'pp-neg' : ''}">${esc(x.response || '—')}</b> · Correct: <b class="pp-pos">${esc(x.key)}</b>
-            ${x.lite ? '<span class="pp-muted" title="Run 🧪 Analyse with the QP and solution PDFs to add question text, explanation and topic">· no question text</span>' : ''}</div>
-          ${why}${revisable(x) ? `<div class="pp-mfoot">${revisionLabel(itemOf(x))}</div>` : ''}
-        </article>`;
-      }
-      return `<article class="pp-mcard pp-tone-${toneOf(x.subject)}">
-        ${head}
-        <div class="pp-mquestion">${esc(x.question)}</div>
-        ${opts}
-        <div class="pp-manswer">Your answer: <b class="${x.response && x.response !== x.key ? 'pp-neg' : ''}">${esc(x.response || '—')}</b> · Correct: <b class="pp-pos">${esc(x.key)}</b>${x.topic ? ` · <span class="pp-muted">${esc(x.topic)}</span>` : ''}</div>
-        ${lackedBox(x)}
-        ${x.solutionText && x.explanation ? `<div class="pp-keypoint">💡 ${esc(x.explanation)}</div>` : ''}
-        ${solutionBox(x)}
-        ${why}${revisable(x) ? `<div class="pp-mfoot">${revisionLabel(itemOf(x))}</div>` : ''}
-      </article>`;
+          <span class="pp-mq">Q${x.q}</span>${tagChips(x)}<span class="pp-mtest">${esc(x.testName)} · ${esc(x.testDate)}</span></header>
+          <div class="pp-msubj"><span class="pp-dot"></span>${esc(x.subject)} › ${esc(x.theme)}${x.topic ? ` · ${esc(x.topic)}` : ''}</div>`;
+      const noText = !x.question ? `<div class="pp-muted">${x.lite ? 'Synced without PDFs: run 🧪 Analyse with the PDFs to add the question, solution and notes.' : 'Question text not found in the PDF.'}</div>` : '';
+      return `<article class="pp-mcard pp-lk-card-${x.bucket} pp-tone-${toneOf(x.subject)}">${head}${noText}${qBody(x)}
+        ${why}${revisable(x) ? `<div class="pp-mfoot">${revisionLabel(itemOf(x))}</div>` : ''}</article>`;
     };
+
+    let body = '';
+    if (!shown.length) body = '<div class="pp-card pp-muted" style="padding:16px;">Nothing matches these filters. <button class="pp-link" data-mb-clear="1">Clear filters</button></div>';
+    else if ((mb.sort || 'subject') === 'subject') {
+      const groups = new Map();
+      shown.forEach((x) => {
+        if (!groups.has(x.subject)) groups.set(x.subject, new Map());
+        const g = groups.get(x.subject);
+        if (!g.has(x.theme)) g.set(x.theme, []);
+        g.get(x.theme).push(x);
+      });
+      const countIn = (themes) => [...themes.values()].reduce((n, l) => n + l.length, 0);
+      body = [...groups.entries()].sort((a, b) => countIn(b[1]) - countIn(a[1])).map(([subj, themes]) => `
+        <section class="pp-group pp-tone-${toneOf(subj)}">
+          <h4><span class="pp-dot"></span>${esc(subj)} <span class="pp-muted">${countIn(themes)}</span></h4>
+          ${[...themes.entries()].sort((a, b) => b[1].length - a[1].length).map(([theme, list]) => `
+            <div class="pp-theme"><div class="pp-theme-title">${esc(theme)} <span class="pp-muted">${list.length}</span></div>
+              <div class="pp-mgrid">${list.sort((a, b) => BOOK_BUCKETS.indexOf(a.bucket) - BOOK_BUCKETS.indexOf(b.bucket)).map(card).join('')}</div></div>`).join('')}
+        </section>`).join('');
+    } else {
+      const sorted = shown.slice().sort((a, b) => mb.sort === 'newest'
+        ? String(b.testDate).localeCompare(String(a.testDate)) || a.q - b.q
+        : String(a.testDate).localeCompare(String(b.testDate)) || String(a.testId).localeCompare(String(b.testId)) || a.q - b.q);
+      body = `<div class="pp-mgrid">${sorted.map(card).join('')}</div>`;
+    }
 
     el.innerHTML = `
       <div class="pp-hero pp-hero-mb">
         <div class="pp-hero-icon">📕</div>
-        <div><h3>Mistake Book</h3><p>${mistakeCount} questions to learn from across ${analyses.length} test${analyses.length === 1 ? '' : 's'}. Tag why each went wrong, then revise the due ones until they stick.</p>
+        <div><h3>Mistake Book</h3><p>${mistakeCount} questions to learn from across ${analyses.length} test${analyses.length === 1 ? '' : 's'}. Colours show what went wrong; each card says where you lacked and shows the exact solution.</p>
           <span class="pp-save-status"></span></div>
         <div class="pp-hero-actions">
           <button class="p-btn pp-revise-btn" id="pp-revise" ${dueShown.length ? '' : 'disabled'}>🔁 Revise ${dueShown.length} due</button>
@@ -1680,32 +1753,38 @@ DATA: ${JSON.stringify(compact)}`;
         </div>
       </div>
       ${analyses.length ? `
-      <div class="pp-filters">
-        <input id="pp-mb-search" class="p-input" placeholder="Search question, topic, explanation…" value="${esc(mb.q)}" />
-        ${chipRow('Test', 'test', testOpts, mb.test)}
-        ${chipRow('Type', 'bucket', bucketOpts, mb.bucket)}
-        ${chipRow('Subject', 'subject', subjOpts, mb.subject)}
-        ${chipRow('Theme', 'theme', themeOpts, mb.theme)}
-        ${chipRow('Reason', 'reason', reasonOpts, mb.reason)}
+      <div class="pp-card pp-filterbar">
+        <div class="pp-cats">${catChips}</div>
+        <div class="pp-dd">
+          <label>Test<select data-dd="test" class="p-select">${testSel}</select></label>
+          <label>Subject<select data-dd="subject" class="p-select">${subjSel}</select></label>
+          <label>Theme<select data-dd="theme" class="p-select" ${mb.subject ? '' : 'disabled'}>${themeSel}</select></label>
+          <label>Confidence<select data-dd="tag" class="p-select">${tagSel}</select></label>
+          <label>Why wrong<select data-dd="reason" class="p-select">${reasonSel}</select></label>
+          <label>Revision<select data-dd="rev" class="p-select">${revSel}</select></label>
+          <label>Sort<select data-dd="sort" class="p-select">${sortSel}</select></label>
+        </div>
+        <div class="pp-dd-foot">
+          <input id="pp-mb-search" class="p-input" placeholder="Search question, topic, solution, notes…" value="${esc(mb.q)}" />
+          <span class="pp-muted">Showing <b>${shown.length}</b> · ${dueShown.length} due for revision</span>
+          ${activeFilters ? '<button class="p-btn p-btn-ghost" data-mb-clear="1">✕ Clear filters</button>' : ''}
+        </div>
       </div>
-      <div class="pp-muted" style="margin:6px 2px 10px;">Showing ${shown.length} · ${dueShown.length} due for revision (the Revise button uses these filters)</div>
-      ${[...groups.entries()].sort((a, b) => countIn(b[1]) - countIn(a[1])).map(([subj, themes]) => `
-        <section class="pp-group pp-tone-${toneOf(subj)}">
-          <h4><span class="pp-dot"></span>${esc(subj)} <span class="pp-muted">${countIn(themes)}</span></h4>
-          ${[...themes.entries()].sort((a, b) => b[1].length - a[1].length).map(([theme, list]) => `
-            <div class="pp-theme"><div class="pp-theme-title">${esc(theme)} <span class="pp-muted">${list.length}</span></div>
-              <div class="pp-mgrid">${list.sort((a, b) => BOOK_BUCKETS.indexOf(a.bucket) - BOOK_BUCKETS.indexOf(b.bucket)).map(card).join('')}</div></div>`).join('')}
-        </section>`).join('') || '<div class="pp-muted" style="padding:12px;">Nothing matches these filters.</div>'}`
+      ${body}`
       : '<div class="pp-card" style="margin:16px;">No tests analysed yet. Use <b>🧪 Analyse</b> to add your first one.</div>'}`;
 
     setSaveStatus(saving ? 'saving' : mprogDirty ? 'pending' : '');
     $id('pp-mb-refresh').addEventListener('click', () => renderMistakePane(true));
     $id('pp-revise').addEventListener('click', () => startRevise(el, analyses, dueShown));
-    el.querySelectorAll('.pp-chip').forEach((b) => b.addEventListener('click', () => {
-      const f = b.dataset.f;
-      mb[f] = b.dataset.v;
-      if (f === 'test' || f === 'bucket') { mb.subject = ''; mb.theme = ''; }
+    el.querySelectorAll('.pp-cat').forEach((b) => b.addEventListener('click', () => { mb.bucket = b.dataset.v; drawMistakes(el, analyses); }));
+    el.querySelectorAll('[data-dd]').forEach((sel) => sel.addEventListener('change', () => {
+      const f = sel.dataset.dd;
+      mb[f] = sel.value;
       if (f === 'subject') mb.theme = '';
+      drawMistakes(el, analyses);
+    }));
+    el.querySelectorAll('[data-mb-clear]').forEach((b) => b.addEventListener('click', () => {
+      Object.assign(mb, { test: '', bucket: '', subject: '', theme: '', tag: '', reason: '', rev: '', q: '' });
       drawMistakes(el, analyses);
     }));
     // Reason chips update in place (no redraw, so the page doesn't jump).
@@ -2271,7 +2350,7 @@ DATA: ${JSON.stringify(compact)}`;
       const vf = e.target.closest('[data-vault-file]');
       if (vf) { e.stopPropagation(); openVaultFile(vf.dataset.vaultFile); return; }
       const open = e.target.closest('[data-open-mb]');
-      if (open) { Object.assign(mb, { test: open.dataset.openMb, bucket: '', subject: '', theme: '', reason: '' }); showPane('mistakes'); return; }
+      if (open) { Object.assign(mb, { test: open.dataset.openMb, bucket: '', subject: '', theme: '', tag: '', reason: '', rev: '', q: '' }); showPane('mistakes'); return; }
       const go = e.target.closest('[data-analyse-test]');
       if (go) {
         pendingTestId = go.dataset.analyseTest;
@@ -2280,8 +2359,15 @@ DATA: ${JSON.stringify(compact)}`;
         showPane('analyse');
         return;
       }
+      const qf = e.target.closest('[data-qf]');
+      if (qf) {
+        const wrap = qf.closest('.pp-qlist-wrap');
+        wrap.dataset.f = qf.dataset.qf;
+        wrap.querySelectorAll('[data-qf]').forEach((b) => b.classList.toggle('active', b === qf));
+        return;
+      }
       const topic = e.target.closest('[data-mb-subject]');
-      if (topic) { Object.assign(mb, { test: '', bucket: '', reason: '', subject: topic.dataset.mbSubject, theme: topic.dataset.mbTheme || '' }); showPane('mistakes'); return; }
+      if (topic) { Object.assign(mb, { test: '', bucket: '', tag: '', reason: '', rev: '', q: '', subject: topic.dataset.mbSubject, theme: topic.dataset.mbTheme || '' }); showPane('mistakes'); return; }
       const past = e.target.closest('[data-past]');
       if (past) {
         try { renderReport($id('pp-report'), await loadAnalysis(past.dataset.past)); $id('pp-report').scrollIntoView({ behavior: 'smooth' }); }
