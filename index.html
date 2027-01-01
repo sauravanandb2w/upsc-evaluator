@@ -1513,7 +1513,7 @@
           </div>
         </div>
       </details>
-      <div style="font-size:12px;color:var(--text-muted);margin-bottom:12px;">PDF links attached to each test. Add/update them via the Answer Key pane.</div>
+      <div style="font-size:12px;color:var(--text-muted);margin-bottom:12px;">Analysed tests open their PDFs straight from your GitHub vault (· GitHub). For other tests, attach a link here.</div>
       <div id="papers-list"></div>
     </div>
 
@@ -7738,7 +7738,19 @@ function renderPapers() {
     const btnGroup = document.createElement('div');
     btnGroup.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap;align-items:center;';
 
-    function pdfBtn(val, label, icon) {
+    // Analysed tests: the PDFs are already in the GitHub vault (opened by prelims-pipeline.js via data-pdf).
+    const vaultBase = t.vaultAnalysis ? t.vaultAnalysis.replace(/\/analysis\.json$/, '') : '';
+    function pdfBtn(val, label, icon, vaultFile) {
+      if (!val && vaultBase) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'p-btn p-btn-ghost';
+        b.dataset.pdf = `${vaultBase}/${vaultFile}`;
+        b.title = 'Saved in your GitHub vault by Analyse';
+        b.style.cssText = 'font-size:11px;padding:4px 10px;';
+        b.textContent = `${icon} ${label} · GitHub`;
+        return b;
+      }
       if (val) {
         const a = document.createElement('a');
         a.href = val; a.target = '_blank';
@@ -7753,13 +7765,14 @@ function renderPapers() {
         return sp;
       }
     }
-    btnGroup.appendChild(pdfBtn(t.qPdf,  'Question Paper', '📄'));
-    btnGroup.appendChild(pdfBtn(t.akPdf, 'Answer Key', '🔑'));
+    btnGroup.appendChild(pdfBtn(t.qPdf,  'Question Paper', '📄', 'qp.pdf'));
+    btnGroup.appendChild(pdfBtn(t.akPdf, 'Answer Key', '🔑', 'solution.pdf'));
 
     const editBtn = document.createElement('button');
     editBtn.className = 'p-btn p-btn-ghost';
     editBtn.style.cssText = 'font-size:11px;padding:4px 10px;';
-    editBtn.textContent = '✏️ Attach PDFs';
+    editBtn.textContent = vaultBase ? '✏️ Other link' : '✏️ Attach PDFs';
+    if (vaultBase) editBtn.title = 'Not needed: this test\'s PDFs are in GitHub. Use only to point to a different copy.';
     btnGroup.appendChild(editBtn);
 
     viewRow.appendChild(info);
@@ -8148,8 +8161,8 @@ window.PrelimsAPI = {
 
 })(); // end PRELIMS MODULE
 </script>
-<link rel="stylesheet" href="prelims-pipeline.css?v=20270102d" />
-<link rel="stylesheet" href="ui-refresh.css?v=20270102d" />
-<script src="prelims-pipeline.js?v=20270102d"></script>
+<link rel="stylesheet" href="prelims-pipeline.css?v=20270102e" />
+<link rel="stylesheet" href="ui-refresh.css?v=20270102e" />
+<script src="prelims-pipeline.js?v=20270102e"></script>
 </body>
 </html>
