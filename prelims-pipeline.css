@@ -433,3 +433,9 @@ button.pp-weak-item:hover { outline: 2px solid var(--danger); }
 .pp-tg-chips { display: flex; gap: 4px; flex-wrap: wrap; margin-left: auto; }
 .pp-tg-chip { font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 10px; color: #fff; background: var(--pp-accent, #94a3b8); }
 .pp-testgroup > .pp-mgrid { padding: 12px; }
+
+/* Bookmarks */
+.pp-star { background: none; border: 0; cursor: pointer; font-size: 18px; line-height: 1; padding: 0 4px 0 0; color: var(--text-muted); }
+.pp-star:hover { transform: scale(1.15); }
+.pp-star.on { color: #f5b301; }
+.pp-star-chip.active { background: #fff4cc; border-color: #f5b301; color: #7a5a00; }

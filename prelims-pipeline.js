@@ -1804,7 +1804,7 @@ DATA: ${JSON.stringify(compact)}`;
   // =====================================================================
   const cache = new Map();
   let indexCache = null;
-  const mb = { test: '', bucket: '', subject: '', theme: '', topic: '', tag: '', reason: '', rev: '', sort: 'test', q: '', open: null };
+  const mb = { star: '', test: '', bucket: '', subject: '', theme: '', topic: '', tag: '', reason: '', rev: '', sort: 'test', q: '', open: null };
 
   async function loadIndex(force) {
     if (!indexCache || force) indexCache = (await vaultGetJson('index.json')) || [];
@@ -2018,7 +2018,7 @@ DATA: ${JSON.stringify(compact)}`;
   const TAG_FILTERS = { E3: 'E3 · Sure', E2: 'E2 · 50:50', E1: 'E1 · 1 of 3', E0: 'E0 · Pure guess', untagged: 'No tag', T: 'Used a trick (T)', R: 'Revised answer (R)' };
   const SORTS = { test: 'Group by test (fold / unfold)', subject: 'Group by subject', flat: 'One list, newest test first' };
   /** Filter state per book (so each book remembers its own filters). */
-  const qb = { test: '', bucket: '', subject: '', theme: '', topic: '', tag: '', reason: '', rev: '', inbook: '', sort: 'test', q: '', open: null };
+  const qb = { star: '', test: '', bucket: '', subject: '', theme: '', topic: '', tag: '', reason: '', rev: '', inbook: '', sort: 'test', q: '', open: null };
   const bookState = (mode) => (mode === 'mistake' ? mb : qb);
 
   /** Sources ("what to refer") and your own note, shown on every card. */
@@ -2091,8 +2091,10 @@ DATA: ${JSON.stringify(compact)}`;
     };
     const tagMatch = (x, t) => (t === 'T' || t === 'R' ? x.tags.includes(t) : levelOf(x.tags) === t);
     const needle = st.q.trim().toLowerCase();
+    const starred = (x) => !!itemOf(x).star;
     const pass = (x, skip) =>
-      (skip === 'test' || !st.test || x.testId === st.test)
+      (skip === 'star' || !st.star || starred(x))
+      && (skip === 'test' || !st.test || x.testId === st.test)
       && (skip === 'bucket' || !st.bucket || x.bucket === st.bucket)
       && (skip === 'subject' || !st.subject || x.subject === st.subject)
       && (skip === 'theme' || !st.theme || x.theme === st.theme)
@@ -2127,13 +2129,15 @@ DATA: ${JSON.stringify(compact)}`;
     const present = BOOK_BUCKETS.filter((b) => all.some((x) => x.bucket === b));
     const catChips = [['', isMB ? '📕 Everything here' : '🗂️ All questions', all.filter((x) => pass(x, 'bucket')).length],
       ...present.map((b) => [b, `${BUCKETS[b].icon} ${BUCKETS[b].label}`, count('bucket', (x) => x.bucket === b)])]
-      .map(([v, label, n]) => `<button class="pp-chip pp-cat ${v ? 'pp-b-' + v : ''} ${st.bucket === v ? 'active' : ''}" data-f="bucket" data-v="${v}">${label} <span>${n}</span></button>`).join('');
-    const activeFilters = ['test', 'bucket', 'subject', 'theme', 'topic', 'tag', 'reason', 'rev', 'inbook', 'q'].filter((k) => st[k]).length;
+      .map(([v, label, n]) => `<button class="pp-chip pp-cat ${v ? 'pp-b-' + v : ''} ${st.bucket === v ? 'active' : ''}" data-f="bucket" data-v="${v}">${label} <span>${n}</span></button>`).join('')
+      + `<button class="pp-chip pp-star-chip ${st.star ? 'active' : ''}" data-star-filter="1" title="Show only bookmarked questions">${st.star ? '⭐' : '☆'} Bookmarked <span>${count('star', starred)}</span></button>`;
+    const activeFilters = ['star', 'test', 'bucket', 'subject', 'theme', 'topic', 'tag', 'reason', 'rev', 'inbook', 'q'].filter((k) => st[k]).length;
 
     const card = (x) => {
       const inMB = inMistakeBook(x);
       const why = x.bucket !== 'left' && x.bucket !== 'solid' ? reasonChips(x) : '';
-      const head = `<header><span class="pp-bucket pp-b-${x.bucket}" title="${esc(BUCKETS[x.bucket].hint)}">${BUCKETS[x.bucket].icon} ${BUCKETS[x.bucket].label}</span>
+      const on = starred(x);
+      const head = `<header><button class="pp-star ${on ? 'on' : ''}" data-act="star" title="${on ? 'Remove bookmark' : 'Bookmark this question'}" aria-pressed="${on}">${on ? '⭐' : '☆'}</button><span class="pp-bucket pp-b-${x.bucket}" title="${esc(BUCKETS[x.bucket].hint)}">${BUCKETS[x.bucket].icon} ${BUCKETS[x.bucket].label}</span>
           <span class="pp-mq">Q${x.q}</span>${tagChips(x)}${!isMB && inMB ? '<span class="pp-inbook">📕 In Mistake Book</span>' : ''}${x.edited ? '<span class="pp-edited" title="You edited this card">✏️ edited</span>' : ''}
           <span class="pp-mtest">${esc(x.testName)} · ${esc(x.testDate)}</span></header>
           <div class="pp-msubj"><span class="pp-dot"></span>${esc(x.subject)} › ${esc(x.theme)}${x.topic ? ` · ${esc(x.topic)}` : ''}</div>`;
@@ -2252,10 +2256,11 @@ DATA: ${JSON.stringify(compact)}`;
       const cat = e.target.closest('.pp-cat');
       if (cat) { st.bucket = cat.dataset.v; redraw(); return; }
       if (e.target.closest('[data-mb-clear]')) {
-        Object.assign(st, { test: '', bucket: '', subject: '', theme: '', topic: '', tag: '', reason: '', rev: '', inbook: '', q: '' });
+        Object.assign(st, { star: '', test: '', bucket: '', subject: '', theme: '', topic: '', tag: '', reason: '', rev: '', inbook: '', q: '' });
         redraw(); return;
       }
       if (e.target.closest('[data-act="refresh"]')) { renderBook(el.__book.mode, true); return; }
+      if (e.target.closest('[data-star-filter]')) { st.star = st.star ? '' : '1'; redraw(); return; }
       const card = e.target.closest('.pp-mcard[data-key]');
       const x = card && el.__book.byKey.get(card.dataset.key);
       // Reasons ("Why did I get it wrong?")
@@ -2269,6 +2274,7 @@ DATA: ${JSON.stringify(compact)}`;
       const act = e.target.closest('[data-act]');
       if (!act || !x) return;
       const a = act.dataset.act;
+      if (a === 'star') { patchItem(x, { star: !itemOf(x).star }); redraw(); return; }
       if (a === 'to-mistake' || a === 'to-question') { patchItem(x, { book: a === 'to-mistake' ? 'mistake' : 'question' }); redraw(); return; }
       if (a === 'edit') {
         card.classList.add('pp-editing');
@@ -2900,7 +2906,7 @@ DATA: ${JSON.stringify(compact)}`;
         return;
       }
       const open = e.target.closest('[data-open-mb]');
-      if (open) { Object.assign(mb, { test: open.dataset.openMb, bucket: '', subject: '', theme: '', tag: '', reason: '', rev: '', q: '' }); showPane('mistakes'); return; }
+      if (open) { Object.assign(mb, { star: '', test: open.dataset.openMb, bucket: '', subject: '', theme: '', tag: '', reason: '', rev: '', q: '' }); showPane('mistakes'); return; }
       const go = e.target.closest('[data-analyse-test]');
       if (go) {
         pendingTestId = go.dataset.analyseTest;
@@ -2917,7 +2923,7 @@ DATA: ${JSON.stringify(compact)}`;
         return;
       }
       const topic = e.target.closest('[data-mb-subject]');
-      if (topic) { Object.assign(mb, { test: '', bucket: '', tag: '', reason: '', rev: '', q: '', subject: topic.dataset.mbSubject, theme: topic.dataset.mbTheme || '' }); showPane('mistakes'); return; }
+      if (topic) { Object.assign(mb, { star: '', test: '', bucket: '', tag: '', reason: '', rev: '', q: '', subject: topic.dataset.mbSubject, theme: topic.dataset.mbTheme || '' }); showPane('mistakes'); return; }
       const past = e.target.closest('[data-past]');
       if (past) {
         try { renderReport($id('pp-report'), await loadAnalysis(past.dataset.past)); $id('pp-report').scrollIntoView({ behavior: 'smooth' }); }
