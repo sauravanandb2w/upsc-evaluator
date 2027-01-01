@@ -1539,6 +1539,158 @@ DATA: ${JSON.stringify(compact)}`;
   }
 
   // =====================================================================
+  // Quick notes (Prelims / Mains / General): a floating "🗒️ Notes" button on every screen.
+  // Saved to the vault as notes.json (merged per note, newest edit wins; deletes kept as tombstones),
+  // with a copy in this browser so notes work even before GitHub is set up.
+  // =====================================================================
+  const NOTES_PATH = 'notes.json';
+  const NOTES_LOCAL = 'upsc_quick_notes';
+  const SCOPES = { prelims: '🔵 Prelims', mains: '✍️ Mains', general: '📌 General' };
+  let notes = null;
+  let notesDirty = false;
+  let notesTimer = null;
+  let notesSaving = null;
+  const qn = { filter: '', showDone: false };
+
+  function mergeNotes(a, b) {
+    const by = new Map();
+    [...((a && a.items) || []), ...((b && b.items) || [])].forEach((n) => {
+      const cur = by.get(n.id);
+      if (!cur || (n.updatedAt || 0) >= (cur.updatedAt || 0)) by.set(n.id, n);
+    });
+    return { version: 1, items: [...by.values()] };
+  }
+  function notesLocalRead() { try { return JSON.parse(localStorage.getItem(NOTES_LOCAL)) || { version: 1, items: [] }; } catch { return { version: 1, items: [] }; } }
+  function notesLocalWrite() { try { localStorage.setItem(NOTES_LOCAL, JSON.stringify(notes)); } catch { /* storage blocked */ } }
+  function notesStatus(text) { const el = $id('qn-status'); if (el) el.textContent = text; }
+
+  async function loadNotes() {
+    if (!notes) notes = notesLocalRead();
+    if (!ghToken()) { notesStatus('Saved on this device only (add a GitHub token to sync)'); return; }
+    try {
+      notes = mergeNotes(await vaultGetJson(NOTES_PATH), notes);
+      notesLocalWrite();
+      notesStatus('');
+    } catch (e) { notesStatus('⛔ ' + e.message); }
+  }
+  function touchNotes() {
+    notesLocalWrite();
+    notesDirty = true;
+    notesStatus('Unsaved…');
+    clearTimeout(notesTimer);
+    notesTimer = setTimeout(saveNotes, 1500);
+  }
+  async function saveNotes() {
+    if (notesSaving) await notesSaving.catch(() => {});
+    if (!notesDirty || !ghToken()) { if (!ghToken()) notesStatus('Saved on this device only (add a GitHub token to sync)'); return; }
+    notesDirty = false;
+    notesStatus('Saving to GitHub…');
+    notesSaving = (async () => {
+      notes = mergeNotes(await vaultGetJson(NOTES_PATH), notes);
+      await vaultPut(NOTES_PATH, textToB64(JSON.stringify(notes, null, 1)), 'quick notes');
+      notesLocalWrite();
+    })();
+    try { await notesSaving; notesStatus(notesDirty ? 'Unsaved…' : '✅ Saved'); }
+    catch (e) { notesDirty = true; notesStatus('⛔ Not saved: ' + e.message); }
+    finally { notesSaving = null; }
+  }
+  window.addEventListener('beforeunload', (e) => { if (notesDirty || notesSaving) { e.preventDefault(); e.returnValue = ''; } });
+
+  function currentScope() {
+    const top = document.querySelector('.top-tab-btn.active');
+    const t = top && top.dataset.top;
+    return t === 'prelims' || t === 'mains' ? t : 'general';
+  }
+
+  function drawNotes() {
+    const list = $id('qn-list');
+    if (!list || !notes) return;
+    const live = notes.items.filter((n) => !n.deleted);
+    const shown = live.filter((n) => (!qn.filter || n.scope === qn.filter) && (qn.showDone || !n.done))
+      .sort((a, b) => (a.done - b.done) || (b.createdAt || 0) - (a.createdAt || 0));
+    $id('qn-chips').innerHTML = [['', 'All'], ...Object.entries(SCOPES)].map(([k, label]) => {
+      const n = live.filter((x) => (!k || x.scope === k) && !x.done).length;
+      return `<button class="pp-chip ${qn.filter === k ? 'active' : ''}" data-qn-filter="${k}">${label} <span>${n}</span></button>`;
+    }).join('') + `<label class="qn-done-toggle"><input type="checkbox" id="qn-show-done" ${qn.showDone ? 'checked' : ''}/> show done</label>`;
+    list.innerHTML = shown.length ? shown.map((n) => `
+      <div class="qn-item ${n.done ? 'qn-done' : ''}" data-id="${esc(n.id)}">
+        <input type="checkbox" class="qn-check" ${n.done ? 'checked' : ''} title="Mark done" />
+        <div class="qn-body"><div class="qn-text">${esc(n.text)}</div>
+          <div class="qn-meta">${SCOPES[n.scope] || ''} · ${esc(new Date(n.createdAt).toLocaleDateString())}</div></div>
+        <button class="qn-del" title="Delete">×</button>
+      </div>`).join('')
+      : `<div class="pp-muted" style="padding:10px 2px;">${live.length ? 'Nothing here.' : 'No notes yet. Jot down anything you want to remember for the next mock or answer.'}</div>`;
+  }
+
+  function addNote() {
+    const ta = $id('qn-text');
+    const text = ta.value.trim();
+    if (!text) return;
+    const now = Date.now();
+    notes.items.push({ id: now.toString(36) + Math.random().toString(36).slice(2, 6), text, scope: $id('qn-scope').value, done: false, createdAt: now, updatedAt: now });
+    ta.value = '';
+    touchNotes();
+    drawNotes();
+    ta.focus();
+  }
+
+  function initNotes() {
+    const fab = document.createElement('button');
+    fab.id = 'qn-fab';
+    fab.type = 'button';
+    fab.textContent = '🗒️ Notes';
+    const panel = document.createElement('section');
+    panel.id = 'qn-panel';
+    panel.hidden = true;
+    panel.setAttribute('aria-label', 'Quick notes');
+    panel.innerHTML = `
+      <div class="qn-head"><b>🗒️ Quick notes</b><span id="qn-status" class="pp-muted"></span><button type="button" class="qn-close" aria-label="Close">×</button></div>
+      <div class="qn-add">
+        <textarea id="qn-text" rows="2" placeholder="e.g. Read all statements before eliminating · Attempt E2s · Add a map in GS1 answers"></textarea>
+        <div class="qn-add-row">
+          <select id="qn-scope">${Object.entries(SCOPES).map(([k, v]) => `<option value="${k}">${v}</option>`).join('')}</select>
+          <span class="pp-muted">Ctrl/⌘ + Enter to add</span>
+          <button type="button" class="p-btn p-btn-primary" id="qn-add">Add note</button>
+        </div>
+      </div>
+      <div class="qn-chips" id="qn-chips"></div>
+      <div class="qn-list" id="qn-list"></div>`;
+    document.body.appendChild(fab);
+    document.body.appendChild(panel);
+
+    const open = async () => {
+      panel.hidden = false;
+      fab.classList.add('qn-hidden');
+      $id('qn-scope').value = currentScope();
+      if (!notes) { notes = notesLocalRead(); drawNotes(); }
+      $id('qn-text').focus();
+      await loadNotes();
+      drawNotes();
+    };
+    fab.addEventListener('click', open);
+    panel.querySelector('.qn-close').addEventListener('click', () => { panel.hidden = true; fab.classList.remove('qn-hidden'); });
+    $id('qn-add').addEventListener('click', addNote);
+    $id('qn-text').addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); addNote(); } });
+    panel.addEventListener('click', (e) => {
+      const f = e.target.closest('[data-qn-filter]');
+      if (f) { qn.filter = f.dataset.qnFilter; drawNotes(); return; }
+      const item = e.target.closest('.qn-item');
+      if (!item) return;
+      const n = notes.items.find((x) => x.id === item.dataset.id);
+      if (!n) return;
+      if (e.target.closest('.qn-del')) {
+        if (!confirm('Delete this note?')) return;
+        Object.assign(n, { deleted: true, updatedAt: Date.now() });
+      } else if (e.target.classList.contains('qn-check')) {
+        Object.assign(n, { done: e.target.checked, updatedAt: Date.now() });
+      } else return;
+      touchNotes();
+      drawNotes();
+    });
+    panel.addEventListener('change', (e) => { if (e.target.id === 'qn-show-done') { qn.showDone = e.target.checked; drawNotes(); } });
+  }
+
+  // =====================================================================
   // Wiring
   // =====================================================================
   function showPane(name) {
@@ -1547,6 +1699,7 @@ DATA: ${JSON.stringify(compact)}`;
   }
 
   function init() {
+    initNotes(); // works on every screen, even if the prelims module is missing
     if (!api()) { console.warn('PrelimsAPI missing: prelims-pipeline.js loaded before index.html main script?'); return; }
     document.querySelectorAll('.prelims-sub-btn[data-pane="analyse"]').forEach((b) => b.addEventListener('click', renderAnalysePane));
     document.querySelectorAll('.prelims-sub-btn[data-pane="mistakes"]').forEach((b) => b.addEventListener('click', () => renderMistakePane(false)));

@@ -805,8 +805,8 @@
 
   <!-- TOP-LEVEL TABS -->
   <nav class="nav top-nav">
-    <button class="top-tab-btn active" data-top="prelims">🔵 Preliminary Examination (an objective screening test)</button>
-    <button class="top-tab-btn" data-top="mains">✍️ Main Examination</button>
+    <button class="top-tab-btn active" data-top="prelims" title="Preliminary Examination (objective screening test)">🔵 Prelims</button>
+    <button class="top-tab-btn" data-top="mains" title="Main Examination">✍️ Mains</button>
     <button class="top-tab-btn" data-top="remember">🧠 How to Remember</button>
   </nav>
 
@@ -1864,7 +1864,7 @@
     <div class="card">
       <label>About</label>
       <p class="hint" style="font-size:13px;line-height:1.6;">
-        Single-file local app. All data stored in browser localStorage only. No backend.
+        Runs in your browser, with no server of its own. Tests, PDFs, analyses, the Mistake Book, revision progress and Mains evaluations are saved to your <b>private</b> GitHub repo (set in Prelims → Analyse → GitHub vault) using the token in Settings. Settings, API keys and drafts stay in this browser only; answers are sent to the AI provider you pick for evaluation.
         PYQ data from <a href="https://github.com/sauravanandb2w/upsc-mains-pyq" target="_blank">upsc-mains-pyq</a>.
         Source: <a href="https://github.com/sauravanandb2w/upsc-evaluator" target="_blank">upsc-evaluator</a>.
       </p>
@@ -1872,7 +1872,7 @@
   </section>
 
   <div class="footer">
-    📝 UPSC Evaluator · Prelims + Mains · 100% client-side
+    📝 UPSC Evaluator · Prelims + Mains · runs in your browser · data saved to your private GitHub vault
   </div>
 </div>
 
@@ -8119,6 +8119,7 @@ window.PrelimsAPI = {
 })(); // end PRELIMS MODULE
 </script>
 <link rel="stylesheet" href="prelims-pipeline.css" />
+<link rel="stylesheet" href="ui-refresh.css" />
 <script src="prelims-pipeline.js"></script>
 </body>
 </html>
