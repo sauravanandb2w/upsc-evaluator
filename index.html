@@ -1275,6 +1275,10 @@
             </select>
           </div>
           <div>
+            <div class="p-label">Number of questions</div>
+            <input type="number" id="p-numq" class="p-input" min="1" max="160" value="100" title="Sectional or shorter tests: set the real count (1–160)" />
+          </div>
+          <div>
             <div class="p-label">Test Date</div>
             <input type="date" id="p-date" class="p-input" />
           </div>
@@ -4829,9 +4833,17 @@ function pGenId(type) {
 }
 
 // --- Scoring engine ---
-function scoreTest(responses, keys, type) {
+/** Default question count per paper; a test can override it with test.numQ (sectional / shorter papers). */
+function defaultQCount(type) { return type === 'CSAT' ? 80 : 100; }
+/** Questions in a test: numQ if set (1–160, the OMR sheet's size), else the paper default. */
+function qCount(type, numQ) {
+  const n = parseInt(numQ, 10);
+  return n >= 1 && n <= 160 ? n : defaultQCount(type);
+}
+
+function scoreTest(responses, keys, type, numQ) {
   let correct = 0, wrong = 0, unattempted = 0, notVisited = 0;
-  const n = type === 'CSAT' ? 80 : 100;
+  const n = qCount(type, numQ);
   const detail = [];
   for (let i = 0; i < n; i++) {
     const ans = responses[i] || '';
@@ -4842,14 +4854,14 @@ function scoreTest(responses, keys, type) {
     else { wrong++; detail.push('W'); }
   }
   const score = correct * SCORE_CORRECT + wrong * SCORE_WRONG;
-  const total = type === 'CSAT' ? 160 : 200;
+  const total = n * SCORE_CORRECT; // 200 for a 100-question GS paper, 160 for 80-question CSAT
   return { correct, wrong, unattempted, score: Math.round(score * 100) / 100, total, detail };
 }
 
 // --- 5-set breakdown ---
 // Returns HTML for per-test 5-Q block analysis with expandable drill-down
 function renderSetBlocks(test, type) {
-  const n = type === 'CSAT' ? 80 : 100;
+  const n = qCount(type, test.numQ);
   const detail = test.scored.detail; // array of 'C'/'W'/'U'
   const sets = setBreakdown(detail, type);
 
@@ -4960,9 +4972,9 @@ function makeOMRRow(i, type, data, opts) {
         data.responses[i] = opt;
         b.classList.add('selected');
       }
-      const n = type === 'CSAT' ? 80 : 100;
+      const n = qCount(type, data.numQ);
       updateOMRProgress(row.closest('.omr-sheet') || row.parentNode, n, data);
-      pSaveDraft({ type, responses: data.responses, tags: data.tags, _partial: true });
+      pSaveDraft({ ...data, type, _partial: true });
     });
     bubblesEl.appendChild(b);
   });
@@ -4990,7 +5002,7 @@ function makeOMRRow(i, type, data, opts) {
   trickPicker.value = getTrickRef(data.tags, i);
   trickPicker.addEventListener('change', () => {
     setTrickRef(data.tags, i, trickPicker.value);
-    pSaveDraft({ type, responses: data.responses, tags: data.tags, _partial: true });
+    pSaveDraft({ ...data, type, _partial: true });
   });
 
   function refreshTrickPicker() {
@@ -5015,9 +5027,9 @@ function makeOMRRow(i, type, data, opts) {
       const now = getExamTags(data.tags, i);
       tagSel.querySelectorAll('.omr-tag-btn').forEach(b => b.classList.toggle('active-tag', now.includes(b.dataset.tag)));
       refreshTrickPicker();
-      const n = type === 'CSAT' ? 80 : 100;
+      const n = qCount(type, data.numQ);
       updateOMRProgress(row.closest('.omr-sheet') || row.parentNode, n, data);
-      pSaveDraft({ type, responses: data.responses, tags: data.tags, _partial: true });
+      pSaveDraft({ ...data, type, _partial: true });
     });
     tagSel.appendChild(t);
   });
@@ -5031,7 +5043,7 @@ function makeOMRRow(i, type, data, opts) {
 function renderOMRGrid(container, type, data) {
   // Real UPSC OMR: 4 columns × 40 rows = 160 total; GS uses Q1-100, CSAT Q1-80
   container.innerHTML = '';
-  const active = type === 'CSAT' ? 80 : 100;
+  const active = qCount(type, data.numQ);
   const opts = ['A','B','C','D'];
   const TOTAL = 160; // full OMR sheet
 
@@ -5232,12 +5244,12 @@ function qRowMeta(bookmarks, importance, qIdx) {
   return { bmEl, impEl };
 }
 
-function renderAKGrid(container, type, responses, keys, tags, subjects, notes, bookmarks, importance) {
+function renderAKGrid(container, type, responses, keys, tags, subjects, notes, bookmarks, importance, numQ) {
   notes = notes || {};
   bookmarks = bookmarks || {};
   importance = importance || {};
   container.innerHTML = '';
-  const n = type === 'CSAT' ? 80 : 100;
+  const n = qCount(type, numQ);
   const opts = ['A','B','C','D'];
   const taxSubjects = Object.keys(TAXONOMY[type] || TAXONOMY.GS);
 
@@ -5737,10 +5749,10 @@ function populateAnalyticsTestSelector(filterType) {
 
 function renderSingleTestAnalytics(el, test, filterType) {
   const { correct, wrong, unattempted, score, detail } = test.scored;
-  const total = filterType === 'CSAT' ? 80 : 100;
+  const total = qCount(filterType, test.numQ);
   const attempted = correct + wrong;
   const accuracy = attempted ? Math.round(correct / attempted * 100) : 0;
-  const maxScore = filterType === 'CSAT' ? 160 : 200;
+  const maxScore = test.scored.total || qCount(filterType, test.numQ) * SCORE_CORRECT;
 
   // Tag breakdown (exam + analysis combined)
   const tagCounts = {}, tagCorrect = {};
@@ -5839,7 +5851,7 @@ function renderAnalytics(filterType) {
 
   // Score trend
   const scores = tests.map(t => t.scored.score);
-  const maxScore = filterType === 'CSAT' ? 160 : 200;
+  const maxScore = Math.max(...tests.map(t => t.scored.total || qCount(t.type, t.numQ) * SCORE_CORRECT));
   const avgScore = Math.round(scores.reduce((a,b)=>a+b,0)/scores.length * 10) / 10;
 
   // Accuracy trend
@@ -6160,7 +6172,7 @@ function renderOptimumChart(tests) {
   // Renders SVG bar chart: per-test Attempted / Correct / Wrong with ideal line
   if (!tests || !tests.length) return '<div style="color:var(--text-muted);font-size:12px;">No data.</div>';
   const W = 520, H = 180, PAD = { l:36, r:12, t:16, b:40 };
-  const maxQ = tests[0]?.type === 'CSAT' ? 80 : 100;
+  const maxQ = Math.max(...tests.map(t => qCount(t.type, t.numQ)));
   const cW = Math.max(16, Math.floor((W - PAD.l - PAD.r) / tests.length) - 4);
   const gW = cW / 3 + 1;
   const chartH = H - PAD.t - PAD.b;
@@ -6239,7 +6251,7 @@ function renderTagAnalytics(tagCounts, tagCorrect) {
 }
 
 function renderSetHeatmap(tests, type) {
-  const n = type === 'CSAT' ? 80 : 100;
+  const n = Math.max(qCount(type), ...tests.map(t => qCount(t.type, t.numQ)));
   const nSets = n / 5;
   // Accumulate set performance across tests
   const setTotals = Array(nSets).fill(0);
@@ -6798,7 +6810,8 @@ function startOMR() {
   const name = document.getElementById('p-name').value.trim() || 'Untitled Test';
   const official = document.getElementById('p-official').checked;
   if (!date) { alert('Please select a test date.'); return; }
-  omrData = { type, date, name, official, responses:{}, tags:{} };
+  const numQ = qCount(type, document.getElementById('p-numq')?.value);
+  omrData = { type, numQ, date, name, official, responses:{}, tags:{} };
   showOMRContainer(type, name, official);
   pSaveDraft({ ...omrData, _partial: true });
 }
@@ -6806,7 +6819,9 @@ function startOMR() {
 function resumeOMR() {
   const draft = pGetDraft();
   if (!draft) return;
-  omrData = { type: draft.type, responses: draft.responses||{}, tags: draft.tags||{} };
+  omrData = { type: draft.type, numQ: qCount(draft.type, draft.numQ), responses: draft.responses||{}, tags: draft.tags||{} };
+  const numQInput = document.getElementById('p-numq');
+  if (numQInput) numQInput.value = omrData.numQ;
   const nameInput = document.getElementById('p-name');
   const typeInput = document.getElementById('p-type');
   if (draft.name) { nameInput.value = draft.name; omrData.name = draft.name; }
@@ -6817,7 +6832,7 @@ function resumeOMR() {
 function showOMRContainer(type, name, official) {
   document.getElementById('p-omr-container').style.display = '';
   document.getElementById('p-omr-title').textContent = `${type} — ${name}${official ? ' 🏛️' : ''}`;
-  const n = type === 'CSAT' ? 80 : 100;
+  const n = qCount(type, omrData.numQ);
   document.getElementById('p-omr-progress').textContent = `${Object.keys(omrData.responses).length}/${n} answered`;
   const grid = document.getElementById('p-omr-grid');
   renderOMRGrid(grid, type, omrData);
@@ -6837,7 +6852,7 @@ function saveOMR() {
   const name = document.getElementById('p-name').value.trim() || 'Untitled Test';
   const official = document.getElementById('p-official').checked;
   if (!date) { alert('Select a date first.'); return; }
-  const n = type === 'CSAT' ? 80 : 100;
+  const numQ = qCount(type, omrData.numQ);
   // Validate at least 1 answer
   if (!Object.keys(omrData.responses).length) {
     alert('Please fill in at least some answers before saving.'); return;
@@ -6845,7 +6860,7 @@ function saveOMR() {
   const id = pGenId(type);
   const val = (elId) => (document.getElementById(elId)?.value || '').trim();
   const testObj = {
-    id, type, date, name, official,
+    id, type, numQ, date, name, official,
     // Test details (also editable later in 🧪 Analyse)
     series: val('p-series'), testNo: val('p-testno'), syllabus: val('p-syllabus'), detailNotes: val('p-notes'),
     responses: { ...omrData.responses },
@@ -6908,7 +6923,8 @@ function loadAKSheet() {
     akData.subjects,
     akData.notes,
     akData.bookmarks,
-    akData.importance
+    akData.importance,
+    test.numQ
   );
 }
 
@@ -6918,7 +6934,7 @@ function submitAnswerKey() {
   const idx = tests.findIndex(t => t.id === akData.testId);
   if (idx < 0) { alert('Test not found.'); return; }
   const test = tests[idx];
-  const n = test.type === 'CSAT' ? 80 : 100;
+  const n = qCount(test.type, test.numQ);
   const answeredKeys = Object.keys(akData.keys).length;
   if (answeredKeys < n * 0.5) {
     if (!confirm(`Only ${answeredKeys}/${n} keys entered. Submit anyway?`)) return;
@@ -6930,7 +6946,7 @@ function submitAnswerKey() {
   test.importance = JSON.parse(JSON.stringify(akData.importance));
   test.qPdf  = document.getElementById('p-ak-qpdf').value.trim();
   test.akPdf = document.getElementById('p-ak-akpdf').value.trim();
-  test.scored = scoreTest(test.responses, akData.keys, test.type);
+  test.scored = scoreTest(test.responses, akData.keys, test.type, test.numQ);
   tests[idx] = test;
   pSaveTests(tests);
 
@@ -7841,7 +7857,7 @@ function renderReview() {
   const bookmarks  = test.bookmarks  ? JSON.parse(JSON.stringify(test.bookmarks))  : {};
   const importance = test.importance ? JSON.parse(JSON.stringify(test.importance)) : {};
   const subjects = test.subjects || {};
-  const n = test.type === 'CSAT' ? 80 : 100;
+  const n = qCount(test.type, test.numQ);
 
   // Build question list
   const qList = [];
@@ -8067,7 +8083,7 @@ if (document.readyState !== 'loading') {
 
 // Shared with prelims-pipeline.js (Analyse Test + Mistake Book), which loads after this script.
 window.PrelimsAPI = {
-  pGetTests, pSaveTests, pGetDeleted, scoreTest, getExamTags, getTrickRef,
+  pGetTests, pSaveTests, pGetDeleted, scoreTest, qCount, getExamTags, getTrickRef,
   TAXONOMY, TAGS, SURE_TAGS, UNSURE_TAGS, SCORE_CORRECT, SCORE_WRONG,
 };
 
