@@ -1498,7 +1498,7 @@ DATA: ${JSON.stringify(compact)}`;
   const REF_TYPES = {
     notebook: '📓 My notebook', lecture: '🎥 Lecture / video', book: '📘 Book', web: '🌐 Website', pyq: '📝 PYQ', other: '➕ Other',
   };
-  const EDIT_FIELDS = ['question', 'explanation', 'lacked', 'fix', 'subject', 'theme', 'topic'];
+  const EDIT_FIELDS = ['question', 'explanation', 'lacked', 'fix', 'subject', 'theme', 'topic', 'solutionText'];
 
   /** Default: everything except "sure & correct" belongs in the Mistake Book; your override wins. */
   function inMistakeBook(x) {
@@ -1715,7 +1715,10 @@ DATA: ${JSON.stringify(compact)}`;
     const themeOpts = [...new Set([x.theme, ...themes])].map((t) => `<option ${t === x.theme ? 'selected' : ''}>${esc(t)}</option>`).join('');
     const o = x.options || {};
     return `<div class="pp-editor">
-      <div class="pp-ed-title">✏️ Edit this question <span class="pp-muted">(your changes are saved to GitHub; the AI text stays as a backup)</span></div>
+      <div class="pp-ed-title">✏️ Edit this question <span class="pp-muted">(fields start with the current text; your changes are saved to GitHub and the AI text stays as a backup)</span></div>
+      ${!x.question && !x.explanation && !x.solutionText ? `<div class="pp-ed-hint">${x.lite
+        ? 'This test was synced from the browser without its PDFs, so there is no question, solution or AI note to show yet. Run 🧪 Analyse on this test with its question paper and solution PDFs to fill everything in automatically, or type it in below.'
+        : 'No text was found in the PDF for this question. Type it in below, or run 🧪 Analyse again.'}</div>` : ''}
       <label>Question<textarea data-ed="question" rows="4">${esc(x.question || '')}</textarea></label>
       <div class="pp-ed-opts">${['A', 'B', 'C', 'D'].map((k) => `<label>${k}<input data-ed-opt="${k}" value="${esc(o[k] || '')}" /></label>`).join('')}</div>
       <div class="pp-ed-row">
@@ -1726,6 +1729,7 @@ DATA: ${JSON.stringify(compact)}`;
       <label>💡 Key point<textarea data-ed="explanation" rows="2">${esc(x.explanation || '')}</textarea></label>
       <label>Where you lacked<textarea data-ed="lacked" rows="3">${esc(x.lacked || '')}</textarea></label>
       <label>🔧 Fix<input data-ed="fix" value="${esc(x.fix || '')}" /></label>
+      <label>📄 Solution (exactly as in the PDF)<textarea data-ed="solutionText" rows="6">${esc(x.solutionText || '')}</textarea></label>
       <label>🗒️ My note <span class="pp-muted">(mnemonic, your own summary, anything)</span><textarea data-ed="note" rows="3">${esc(itemOf(x).note || '')}</textarea></label>
       <div class="pp-ed-actions">
         <button class="p-btn p-btn-primary" data-act="edit-save">Save</button>

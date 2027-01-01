@@ -396,7 +396,8 @@ button.pp-weak-item:hover { outline: 2px solid var(--danger); }
 .pp-act-add:hover { background: rgba(190, 18, 60, .08); color: #be123c; border-color: #be123c; }
 .pp-inbook { font-size: 11px; font-weight: 700; color: #be123c; background: rgba(190, 18, 60, .1); padding: 2px 8px; border-radius: 10px; }
 .pp-edited { font-size: 11px; color: var(--text-muted); }
-.pp-editing .pp-qview, .pp-editing .pp-card-actions { display: none; }
+/* While editing, the card text stays visible above the form; only the action buttons hide. */
+.pp-editing .pp-card-actions { display: none; }
 .pp-editor, .pp-ref-form { display: flex; flex-direction: column; gap: 8px; background: var(--section-bg); border: 1px solid var(--border); border-radius: 12px; padding: 12px; }
 .pp-editor label, .pp-ref-form label { display: flex; flex-direction: column; gap: 3px; font-size: 11px; font-weight: 700; color: var(--text-muted); }
 .pp-editor textarea, .pp-editor input, .pp-editor select, .pp-ref-form input, .pp-ref-form select { font-size: 13px; font-weight: 400; color: var(--text); padding: 7px 9px; width: 100%; }
@@ -417,3 +418,5 @@ button.pp-weak-item:hover { outline: 2px solid var(--danger); }
 .pp-ref a { font-size: 12px; font-weight: 600; }
 .pp-ref-del { background: none; border: none; color: var(--text-muted); font-size: 16px; cursor: pointer; padding: 0 4px; }
 .pp-ref-del:hover { color: var(--danger); }
+
+.pp-ed-hint { font-size: 12.5px; background: var(--warn-soft); border-left: 4px solid var(--warn); border-radius: 8px; padding: 8px 10px; color: var(--text-soft); }
