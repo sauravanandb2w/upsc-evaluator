@@ -647,11 +647,29 @@
   function spreadOn() {
     try { return localStorage.getItem(SPREAD_KEY) !== '0'; } catch { return true; }
   }
+  /** Models the provider refused this session ("no longer available", 404…): never used again until reload. */
+  const GONE_KEY = 'upsc_gone_models';
+  const goneModels = new Set((() => {
+    // Remembered for 7 days, so the next run doesn't waste a call on a model your key can't use.
+    try {
+      const saved = JSON.parse(localStorage.getItem(GONE_KEY) || '{}');
+      return Object.keys(saved).filter((id) => Date.now() - saved[id] < 7 * 86400000);
+    } catch { return []; }
+  })());
+  function markGone(id) {
+    goneModels.add(id);
+    try { const saved = JSON.parse(localStorage.getItem(GONE_KEY) || '{}'); saved[id] = Date.now(); localStorage.setItem(GONE_KEY, JSON.stringify(saved)); } catch { /* storage blocked */ }
+  }
+  const isModelGone = (e) => /API error 404|no longer available|not found|decommission|deprecated|is unavailable on|not supported for|does not exist/i.test((e && e.message) || '');
+
   function laneModels(setup) {
     const models = [setup.model];
     if (spreadOn() && EXTRA_MODELS[setup.provider]) {
-      const available = new Set(allModelOptions(setup.provider).map((o) => o.id));
-      const extra = EXTRA_MODELS[setup.provider].find((id) => id !== setup.model && available.has(id));
+      const options = allModelOptions(setup.provider).map((o) => o.id).filter((id) => !id.startsWith('__'));
+      const available = new Set(options);
+      const ok = (id) => id !== setup.model && available.has(id) && !goneModels.has(id);
+      // Preferred helpers first, then any other "flash"-type model on the list.
+      const extra = EXTRA_MODELS[setup.provider].find(ok) || options.find((id) => ok(id) && /flash|mini|fast|20b|8b/i.test(id));
       if (extra) models.push(extra);
     }
     return models;
@@ -662,6 +680,13 @@
     const start = LANE_START[setup.provider] || 2;
     const max = LANE_MAX[setup.provider] || 4;
     const lanes = laneModels(setup).map((model) => ({ model, inFlight: 0, limit: start, cooldown: 0, strikes: 0, off: false }));
+    const giveUpQueue = (why) => {
+      while (queue.length) {
+        const j = queue.shift();
+        failed.push(j.i);
+        if (opts.onFail) opts.onFail(j.i, new Error(why));
+      }
+    };
     const queue = items.map((item, i) => ({ item, i, tries: 0 }));
     const failed = [];
     let active = 0;
@@ -670,6 +695,7 @@
       const pump = () => {
         clearTimeout(timer);
         if (opts.stop && opts.stop()) queue.length = 0;
+        if (queue.length && !lanes.some((l) => !l.off)) giveUpQueue('No working model left for this run (see the messages above). Pick another model at the top right and run again.');
         if (!queue.length && !active) { resolve(failed); return; }
         const now = Date.now();
         while (queue.length) {
@@ -691,6 +717,18 @@
           lane.limit = Math.min(max, lane.limit + 0.5);
           lane.strikes = 0;
         } catch (e) {
+          if (isModelGone(e)) {
+            // This model can't be used with your key (e.g. "no longer available to new users"): stop using it and
+            // give the part to the other model, without counting it as a try.
+            if (!lane.off) {
+              lane.off = true;
+              markGone(lane.model);
+              const left = lanes.filter((l) => !l.off).map((l) => l.model);
+              liveLog(`🚫 ${lane.model} isn't available for your API key (${(e.message.match(/"message":\s*"([^"]{0,90})/) || [, e.message.slice(0, 90)])[1]}). ${left.length ? `Continuing with ${left.join(' + ')}.` : 'No other model left.'}`, 'error');
+            }
+            queue.unshift(job);
+            return;
+          }
           if (isTransient(e) && job.tries < 6) {
             job.tries++;
             const wait = e.isRateLimit ? Math.min(e.retryAfter || 30, 65) : Math.min(5 * 2 ** (job.tries - 1), 45);
