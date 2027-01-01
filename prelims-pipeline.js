@@ -258,7 +258,48 @@
     return { version: 1, items };
   }
 
-  window.PrelimsPipelineCore = { normAnswer, chunkPages, mergeItems, levelOf, bucketOf, computeStats, attemptVerdict, aggregateProgress, todayStr, addDays, isDue, reviewItem, mergeMprog, REASONS };
+  /**
+   * Cuts the solution text into one verbatim block per question, using the "start" marker the AI copied for each
+   * question. Whitespace/case-insensitive match; each block runs to the next found marker (capped at maxLen).
+   * Returns { q: "block text exactly as in the PDF" } for the questions whose marker was found.
+   */
+  function locateBlocks(fullText, starts, maxLen = 6000) {
+    const norm = [];
+    const map = [];
+    let prevSpace = false;
+    for (let i = 0; i < fullText.length; i++) {
+      const ch = fullText[i];
+      if (/\s/.test(ch)) {
+        if (prevSpace) continue;
+        norm.push(' '); map.push(i); prevSpace = true;
+      } else {
+        norm.push(ch.toLowerCase()); map.push(i); prevSpace = false;
+      }
+    }
+    const N = norm.join('');
+    const key = (x) => String(x || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    const found = [];
+    const used = new Set();
+    Object.entries(starts).forEach(([q, st]) => {
+      const k = key(st);
+      if (k.length < 10) return;
+      let at = N.indexOf(k);
+      if (at < 0 && k.length > 40) at = N.indexOf(k.slice(0, 40));
+      if (at < 0 && k.length > 24) at = N.indexOf(k.slice(0, 24));
+      if (at >= 0 && !used.has(at)) { used.add(at); found.push({ q: Number(q), at }); }
+    });
+    found.sort((a, b) => a.at - b.at);
+    const out = {};
+    found.forEach((f, i) => {
+      const endN = i + 1 < found.length ? found[i + 1].at : N.length;
+      const s0 = map[f.at];
+      const e0 = endN < map.length ? map[endN] : fullText.length;
+      out[f.q] = fullText.slice(s0, Math.min(e0, s0 + maxLen)).trim();
+    });
+    return out;
+  }
+
+  window.PrelimsPipelineCore = { locateBlocks, normAnswer, chunkPages, mergeItems, levelOf, bucketOf, computeStats, attemptVerdict, aggregateProgress, todayStr, addDays, isDue, reviewItem, mergeMprog, REASONS };
 
   // =====================================================================
   // GitHub vault (private repo, contents API)
@@ -438,6 +479,8 @@
     return done;
   }
 
+  // Exposed for tests only.
+  window.PrelimsPipelineCore.runScheduled = runScheduled;
   // Used by the Mains evaluator in index.html.
   window.PrelimsVault = { saveMainsEvaluation, syncMainsHistory, openVaultFile, repo: vaultRepo };
 
@@ -557,11 +600,16 @@
     return true;
   }
 
-  async function llmJson(prompt, setup, onWait, label = '') {
+  /** Output room per AI call. The default (4,500) cut off question-paper replies: full question text + 4 options
+   *  for ~15 questions, plus the "thinking" tokens newer models spend before answering. */
+  const ANALYSE_MAX_TOKENS = 12000;
+
+  async function llmJson(prompt, setup, onWait, label = '', llmOpts = {}) {
     for (let attempt = 0; ; attempt++) {
       try {
-        return await callLLM(setup.provider, setup.model, prompt, setup.key, null, true);
+        return await callLLM(setup.provider, setup.model, prompt, setup.key, null, true, { maxTokens: ANALYSE_MAX_TOKENS });
       } catch (e) {
+        if (llmOpts.noRetry) throw e; // the scheduler decides: wait, or give this part to another model
         if (isTransient(e) && attempt < 6) {
           const wait = e.isRateLimit ? Math.min(e.retryAfter || 30, 65) : Math.min(5 * 2 ** attempt, 45);
           const why = e.isRateLimit ? 'rate limited' : (/Failed to fetch|NetworkError/i.test(e.message) ? 'network error' : 'model busy (' + (e.message.match(/\d{3}/) || ['5xx'])[0] + ')');
@@ -576,35 +624,109 @@
     }
   }
 
-  /** Parallel AI calls: Groq's free tier rate-limits hard, so fewer at once there. */
-  function poolSize(setup) {
-    return setup.provider === 'groq' ? 2 : 4;
+  /**
+   * Multi-model scheduler for Analyse.
+   * Free tiers limit requests per minute PER MODEL, and each part of a PDF is independent (results are merged by
+   * question number), so parts can be shared between two models of the same provider: when one model is rate-limited
+   * it pauses and the other keeps working, instead of everything waiting 60 s.
+   * Each model starts with a small number of parallel calls, adds one more after successes, and halves it on a
+   * rate limit (so it settles just under the provider's limit).
+   */
+  const SPREAD_KEY = 'upsc_analyse_spread';
+  const EXTRA_MODELS = {
+    gemini: ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-3.5-flash'],
+    groq: ['openai/gpt-oss-120b', 'qwen/qwen3.6-27b', 'openai/gpt-oss-20b'],
+  };
+  const LANE_START = { gemini: 2, groq: 1, openrouter: 4 };
+  const LANE_MAX = { gemini: 3, groq: 2, openrouter: 5 };
+  function spreadOn() {
+    try { return localStorage.getItem(SPREAD_KEY) !== '0'; } catch { return true; }
+  }
+  function laneModels(setup) {
+    const models = [setup.model];
+    if (spreadOn() && EXTRA_MODELS[setup.provider]) {
+      const available = new Set(allModelOptions(setup.provider).map((o) => o.id));
+      const extra = EXTRA_MODELS[setup.provider].find((id) => id !== setup.model && available.has(id));
+      if (extra) models.push(extra);
+    }
+    return models;
   }
 
-  /** Runs worker over items with `limit` in flight; stops starting new ones once done() is true. */
-  async function runPool(items, limit, worker, done) {
-    let next = 0;
-    const lane = async () => {
-      while (next < items.length) {
-        if (done && done()) return;
-        const i = next++;
-        await worker(items[i], i);
-      }
-    };
-    await Promise.all(Array.from({ length: Math.min(limit, items.length) }, lane));
+  /** work(item, index, callSetup) runs one part; throws on failure. Returns the parts that finally failed. */
+  function runScheduled(items, setup, work, opts = {}) {
+    const start = LANE_START[setup.provider] || 2;
+    const max = LANE_MAX[setup.provider] || 4;
+    const lanes = laneModels(setup).map((model) => ({ model, inFlight: 0, limit: start, cooldown: 0, strikes: 0, off: false }));
+    const queue = items.map((item, i) => ({ item, i, tries: 0 }));
+    const failed = [];
+    let active = 0;
+    let timer = null;
+    return new Promise((resolve) => {
+      const pump = () => {
+        clearTimeout(timer);
+        if (opts.stop && opts.stop()) queue.length = 0;
+        if (!queue.length && !active) { resolve(failed); return; }
+        const now = Date.now();
+        while (queue.length) {
+          const lane = lanes.filter((l) => !l.off && l.cooldown <= now && l.inFlight < Math.floor(l.limit)).sort((a, b) => a.inFlight - b.inFlight)[0];
+          if (!lane) break;
+          const job = queue.shift();
+          lane.inFlight++;
+          active++;
+          run(job, lane);
+        }
+        if (queue.length) {
+          const nextFree = Math.min(...lanes.filter((l) => !l.off).map((l) => l.cooldown)) - now;
+          timer = setTimeout(pump, Math.max(300, Math.min(nextFree, 5000)));
+        }
+      };
+      const run = async (job, lane) => {
+        try {
+          await work(job.item, job.i, { ...setup, model: lane.model });
+          lane.limit = Math.min(max, lane.limit + 0.5);
+          lane.strikes = 0;
+        } catch (e) {
+          if (isTransient(e) && job.tries < 6) {
+            job.tries++;
+            const wait = e.isRateLimit ? Math.min(e.retryAfter || 30, 65) : Math.min(5 * 2 ** (job.tries - 1), 45);
+            const why = e.isRateLimit ? 'rate limited' : (/Failed to fetch|NetworkError/i.test(e.message) ? 'network error' : 'busy (' + (e.message.match(/\d{3}/) || ['5xx'])[0] + ')');
+            lane.cooldown = Date.now() + wait * 1000;
+            lane.limit = Math.max(1, Math.floor(lane.limit / 2));
+            lane.strikes++;
+            // Rate-limited 3 times in a row usually means that model's quota is used up for now: stop using it
+            // for this run, as long as another model is still working.
+            if (lane.strikes >= 3 && lanes.some((l) => l !== lane && !l.off)) {
+              lane.off = true;
+              liveLog(`🚫 ${lane.model} keeps hitting its limit (quota may be used up), leaving the rest to ${lanes.filter((l) => !l.off).map((l) => l.model).join(' + ')}`, 'warn');
+            }
+            const others = lanes.filter((l) => l !== lane).map((l) => l.model);
+            liveLog(`⏸️ ${lane.model} ${why}: pausing it ${wait}s${others.length ? `, ${others.join(' + ')} keeps going` : ''} (${opts.name || 'part'} ${job.i + 1} goes back in the queue)`, 'warn');
+            queue.unshift(job);
+          } else {
+            failed.push(job.i);
+            if (opts.onFail) opts.onFail(job.i, e);
+          }
+        } finally {
+          lane.inFlight--;
+          active--;
+          pump();
+        }
+      };
+      pump();
+    });
   }
 
   /** One chunk → items[]. If the model returns broken JSON (often truncation), retries once as two halves. */
-  async function extractChunk(buildPrompt, text, setup, onWait, depth = 0, label = '') {
+  async function extractChunk(buildPrompt, text, setup, onWait, depth = 0, label = '', llmOpts = {}) {
     try {
-      const r = await llmJson(buildPrompt(text), setup, onWait, label);
+      const r = await llmJson(buildPrompt(text), setup, onWait, label, llmOpts);
       return Array.isArray(r && r.items) ? r.items : [];
     } catch (e) {
       if (!e.isRateLimit && depth < 1 && /Invalid JSON|Empty response/.test(e.message) && text.length > 2500) {
         const mid = Math.floor(text.length / 2);
         liveLog(`✂️ ${label}reply was cut off, retrying as two halves`, 'warn');
-        const a = await extractChunk(buildPrompt, text.slice(0, mid + 600), setup, onWait, depth + 1, label + '(1/2) ');
-        const b = await extractChunk(buildPrompt, text.slice(mid - 600), setup, onWait, depth + 1, label + '(2/2) ');
+        const a = await extractChunk(buildPrompt, text.slice(0, mid + 600), setup, onWait, depth + 1, label + '(1/2) ', llmOpts);
+        const b = await extractChunk(buildPrompt, text.slice(mid - 600), setup, onWait, depth + 1, label + '(2/2) ', llmOpts);
         return a.concat(b);
       }
       throw e;
@@ -615,7 +737,7 @@
     const tax = api().TAXONOMY[type] || api().TAXONOMY.GS;
     return `You are reading part of a UPSC Prelims ${type} answer key / solution booklet (questions are numbered 1 to ${numQ}).
 Extract EVERY question whose correct answer appears in this text.
-Return JSON: {"items":[{"q":<question number>,"answer":"A|B|C|D","stem":"<first 200 characters of the question, if the question text is present, else empty>","explanation":"<the solution's explanation condensed to at most 350 characters; keep the key facts>","subject":"<one of: ${Object.keys(tax).join(', ')}>","theme":"<one theme of that subject from this map: ${JSON.stringify(tax)}>","topic":"<specific topic in 2-6 words>"}]}
+Return JSON: {"items":[{"q":<question number>,"start":"<the first 12 words of this question's block in the text, copied EXACTLY as printed (same words, numbers and punctuation), e.g. where it says Q.12 or 12.>","answer":"A|B|C|D","stem":"<first 200 characters of the question, if the question text is present, else empty>","explanation":"<the solution's explanation condensed to at most 350 characters; keep the key facts>","subject":"<one of: ${Object.keys(tax).join(', ')}>","theme":"<one theme of that subject from this map: ${JSON.stringify(tax)}>","topic":"<specific topic in 2-6 words>"}]}
 Rules: "answer" is the option LETTER (convert (a)/1 to A, etc.). If a question's answer is not stated, leave it out. Never invent answers.
 TEXT:
 """
@@ -632,6 +754,29 @@ TEXT:
 """
 ${text}
 """`;
+  }
+
+  const TAG_WORDS = { E3: 'sure (E3)', E2: '50:50 (E2)', E1: 'picked from 3 (E1)', E0: 'pure guess (E0)' };
+  function lackedPrompt(batch) {
+    const items = batch.map((q) => ({
+      q: q.q,
+      category: { wrong: 'answered wrong', overconfident: 'answered wrong although marked SURE', lucky: 'answered correctly but was unsure',
+        unmarked: 'answered correctly, confidence not marked', left: 'not attempted' }[q.bucket],
+      confidence: TAG_WORDS[levelOf(q.tags)] || 'not marked',
+      question: String(q.question || q.stem || '').slice(0, 1500),
+      options: q.options || undefined,
+      student_answer: q.response || 'not attempted',
+      correct_answer: q.key,
+      official_solution: String(q.solutionText || q.explanation || '').slice(0, 2500),
+    }));
+    return `You are a UPSC Prelims mentor reviewing a student's mock test. For EACH question below, say precisely where the student lacked.
+- answered wrong: which fact, statement or concept they misjudged, and why their chosen option is wrong.
+- answered wrong although marked sure: the belief they held confidently that is incorrect.
+- answered correctly but unsure / not marked: what they must firm up so it is not a guess next time.
+- not attempted: the specific knowledge that would have solved it.
+Be concrete (name the statement, article, fact or number). No generic advice. Use the official solution.
+Return JSON: {"items":[{"q":<number>,"lacked":"<1-2 sentences>","fix":"<one short line: what to revise or remember>"}]}
+QUESTIONS: ${JSON.stringify(items)}`;
   }
 
   function summaryPrompt(a) {
@@ -653,7 +798,7 @@ DATA: ${JSON.stringify(compact)}`;
   let steps = [];
   // Live panel (progress bar + timer + log) for the current run.
   const live = { t0: 0, timer: null, lines: [], running: false, phases: {} };
-  const PHASE_WEIGHT = { pdf: 5, key: 55, qtext: 25, summary: 5, save: 10 };
+  const PHASE_WEIGHT = { pdf: 5, key: 45, qtext: 20, lacked: 15, summary: 5, save: 10 };
   function fmtClock(ms) { const s = Math.floor(ms / 1000); return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`; }
   function liveLog(text, level = 'info') {
     if (!live.t0) return;
@@ -669,7 +814,7 @@ DATA: ${JSON.stringify(compact)}`;
   }
   function liveModel(setup) {
     const el = $id('pp-live-model');
-    if (el) el.textContent = `🤖 ${(PROVIDERS[setup.provider] || {}).name || setup.provider} · ${setup.model}`;
+    if (el) el.textContent = `🤖 ${(PROVIDERS[setup.provider] || {}).name || setup.provider} · ${laneModels(setup).join(' + ')}`;
   }
   function livePhase(name, frac) {
     live.phases[name] = Math.max(0, Math.min(1, frac));
@@ -753,7 +898,7 @@ DATA: ${JSON.stringify(compact)}`;
       const setup = llmSetup();
       const n = P.qCount(test.type, test.numQ);
       liveModel(setup);
-      liveLog(`🤖 Model: ${(PROVIDERS[setup.provider] || {}).name || setup.provider} · ${setup.model}`);
+      liveLog(`🤖 ${(PROVIDERS[setup.provider] || {}).name || setup.provider} · main model ${setup.model}${laneModels(setup).length > 1 ? ` · helper ${laneModels(setup)[1]} (parts are shared, so one model's rate limit doesn't stall the run)` : ''}`);
       liveLog(`Test ${test.id} · ${n} questions · ${Object.keys(test.responses || {}).length} answered`);
 
       progress('pdf', 'Reading PDFs…', 'run');
@@ -777,32 +922,26 @@ DATA: ${JSON.stringify(compact)}`;
       let solDone = 0;
       const solFailed = [];
       progress('key', `Extracting answer key and topics… 0/${solChunks.length} parts`, 'run');
-      liveLog(`🔑 Answer key: solution split into ${solChunks.length} parts, ${poolSize(setup)} at a time`);
-      const solPart = async (chunk, i) => {
+      const lanes = laneModels(setup);
+      liveLog(`🔑 Answer key: solution split into ${solChunks.length} parts · ${lanes.length > 1 ? `shared between ${lanes.join(' + ')}` : lanes[0]}`);
+      const solPart = async (chunk, i, cs) => {
         const label = `Key part ${i + 1}/${solChunks.length}: `;
         const t0 = Date.now();
-        liveLog(`→ ${label}sent ${chunk.length.toLocaleString()} chars to ${setup.model}`);
-        try {
-          const items = await extractChunk((t) => solutionPrompt(test.type, n, t), chunk, setup, onWait, 0, label);
-          solItems = solItems.concat(items);
-          liveLog(`← ${label}${itemsSummary(items)} in ${((Date.now() - t0) / 1000).toFixed(1)}s · ${setup.model}`, 'ok');
-          return true;
-        } catch (e) {
-          liveLog(`⛔ ${label}failed: ${e.message.slice(0, 160)}`, 'error');
-          return false;
-        }
-      };
-      await runPool(solChunks, poolSize(setup), async (chunk, i) => {
-        if (!(await solPart(chunk, i))) solFailed.push(i);
+        liveLog(`→ ${label}sent ${chunk.length.toLocaleString()} chars to ${cs.model}`);
+        const items = await extractChunk((t) => solutionPrompt(test.type, n, t), chunk, cs, onWait, 0, label, { noRetry: true });
+        solItems = solItems.concat(items);
         solDone++;
         livePhase('key', solDone / solChunks.length);
         progress('key', `Extracting answer key and topics… ${solDone}/${solChunks.length} parts`, 'run');
-      }, haveAll);
-      // One more try for failed parts, one at a time, unless we already have every answer.
-      for (const i of solFailed) {
-        if (haveAll()) break;
-        liveLog(`↻ Retrying key part ${i + 1} once more…`, 'warn');
-        await solPart(solChunks[i], i);
+        liveLog(`← ${label}${itemsSummary(items)} in ${((Date.now() - t0) / 1000).toFixed(1)}s · ${cs.model}`, 'ok');
+      };
+      const onSolFail = (i, e) => liveLog(`⛔ Key part ${i + 1}: ${e.message.slice(0, 160)}`, 'error');
+      solFailed.push(...await runScheduled(solChunks, setup, solPart, { stop: haveAll, onFail: onSolFail, name: 'key part' }));
+      // One more round for failed parts, unless we already have every answer.
+      if (solFailed.length && !haveAll()) {
+        liveLog(`↻ Retrying ${solFailed.length} failed key part(s) once more…`, 'warn');
+        await runScheduled(solFailed.map((i) => solChunks[i]), setup,
+          (chunk, j, cs) => solPart(chunk, solFailed[j], cs), { stop: haveAll, onFail: onSolFail, name: 'key part' });
       }
       if (haveAll() && solDone < solChunks.length) liveLog(`⏭️ All ${n} answers found; skipped the remaining ${solChunks.length - solDone} parts`, 'ok');
       livePhase('key', 1);
@@ -833,12 +972,19 @@ DATA: ${JSON.stringify(compact)}`;
 
       // 2) Classify every question against your OMR
       const questions = buildQuestions(test, keys, sol_);
+      // Exact solution text per question (cut from the PDF text by code, so it is word-for-word).
+      const starts = {};
+      Object.entries(sol_).forEach(([q, it]) => { if (it.start) starts[q] = it.start; });
+      const blocks = locateBlocks(solPages.join('\n'), starts);
+      questions.forEach((q) => { if (blocks[q.q]) q.solutionText = blocks[q.q]; });
+      liveLog(`📄 Exact solution text matched for ${Object.keys(blocks).length}/${n} questions`, Object.keys(blocks).length >= n * 0.8 ? 'ok' : 'warn');
 
       // 3) Full question text + options, only for Mistake Book questions
       // Every question with a key, so E3 (sure & correct) questions can be reviewed in the Mistake Book too.
       const wanted = questions.filter((q) => BOOK_BUCKETS.includes(q.bucket)).map((q) => q.q);
       if (wanted.length) {
-        const qpChunks = chunkPages(qpPages, 16000, 1200);
+        // Smaller parts than the solution: the reply repeats the full question text + options, so it's long.
+        const qpChunks = chunkPages(qpPages, 9000, 1000);
         let qItems = [];
         const stillWanted = () => {
           const found = new Set(qItems.map((x) => parseInt(x.q, 10)));
@@ -847,24 +993,24 @@ DATA: ${JSON.stringify(compact)}`;
         let qDone = 0;
         progress('qtext', `Reading question text for ${wanted.length} questions… 0/${qpChunks.length} parts`, 'run');
         liveLog(`📝 Question text: QP split into ${qpChunks.length} parts`);
-        await runPool(qpChunks, poolSize(setup), async (chunk, i) => {
+        await runScheduled(qpChunks, setup, async (chunk, i, cs) => {
           const still = stillWanted();
           if (!still.length) return;
           const label = `QP part ${i + 1}/${qpChunks.length}: `;
           const t0 = Date.now();
-          liveLog(`→ ${label}looking for ${still.length} questions with ${setup.model}`);
-          try {
-            const got = (await extractChunk((t) => questionPrompt(still, t), chunk, setup, onWait, 0, label))
-              .filter((x) => still.includes(parseInt(x.q, 10)));
-            qItems = qItems.concat(got);
-            liveLog(`← ${label}${got.length} question texts in ${((Date.now() - t0) / 1000).toFixed(1)}s · ${setup.model}`, 'ok');
-          } catch (e) {
-            liveLog(`⛔ ${label}failed: ${e.message.slice(0, 160)} (those questions just won't have text)`, 'error');
-          }
+          liveLog(`→ ${label}looking for ${still.length} questions with ${cs.model}`);
+          const got = (await extractChunk((t) => questionPrompt(still, t), chunk, cs, onWait, 0, label, { noRetry: true }))
+            .filter((x) => still.includes(parseInt(x.q, 10)));
+          qItems = qItems.concat(got);
           qDone++;
           livePhase('qtext', qDone / qpChunks.length);
           progress('qtext', `Reading question text for ${wanted.length} questions… ${qDone}/${qpChunks.length} parts`, 'run');
-        }, () => !stillWanted().length);
+          liveLog(`← ${label}${got.length} question texts in ${((Date.now() - t0) / 1000).toFixed(1)}s · ${cs.model}`, 'ok');
+        }, {
+          stop: () => !stillWanted().length,
+          name: 'QP part',
+          onFail: (i, e) => liveLog(`⛔ QP part ${i + 1}: ${e.message.slice(0, 160)} (those questions just won't have text)`, 'error'),
+        });
         livePhase('qtext', 1);
         const qMap = mergeItems(qItems);
         questions.forEach((q) => {
@@ -874,6 +1020,37 @@ DATA: ${JSON.stringify(compact)}`;
         const noText = wanted.filter((q) => !(qMap[q] && qMap[q].question));
         progress('qtext', `Question text found for ${wanted.length - noText.length}/${wanted.length} mistakes.`, noText.length ? 'warn' : 'done');
       }
+
+      // 3b) "Where you lacked": one or two lines per question you got wrong, were unsure about, or left.
+      const lackTargets = questions.filter((q) => ['wrong', 'overconfident', 'lucky', 'unmarked', 'left'].includes(q.bucket));
+      if (lackTargets.length) {
+        const batches = [];
+        for (let i = 0; i < lackTargets.length; i += 6) batches.push(lackTargets.slice(i, i + 6));
+        let lDone = 0;
+        progress('lacked', `Working out where you lacked… 0/${lackTargets.length} questions`, 'run');
+        liveLog(`🔍 Where you lacked: ${lackTargets.length} questions in ${batches.length} batches`);
+        await runScheduled(batches, setup, async (batch, i, cs) => {
+          const label = `Lacked batch ${i + 1}/${batches.length}: `;
+          const t0 = Date.now();
+          liveLog(`→ ${label}Q${batch.map((q) => q.q).join(', Q')} to ${cs.model}`);
+          const r = await llmJson(lackedPrompt(batch), cs, onWait, label, { noRetry: true });
+          const byQ = new Map(((r && r.items) || []).map((x) => [parseInt(x.q, 10), x]));
+          batch.forEach((q) => {
+            const x = byQ.get(q.q);
+            if (x && x.lacked) { q.lacked = String(x.lacked).trim(); q.fix = String(x.fix || '').trim(); }
+          });
+          lDone += batch.length;
+          livePhase('lacked', lDone / lackTargets.length);
+          progress('lacked', `Working out where you lacked… ${lDone}/${lackTargets.length} questions`, 'run');
+          liveLog(`← ${label}${byQ.size} notes in ${((Date.now() - t0) / 1000).toFixed(1)}s · ${cs.model}`, 'ok');
+        }, {
+          name: 'lacked batch',
+          onFail: (i, e) => liveLog(`⛔ Lacked batch ${i + 1}: ${e.message.slice(0, 160)} (those cards just won't have the note)`, 'error'),
+        });
+        const got = lackTargets.filter((q) => q.lacked).length;
+        progress('lacked', `"Where you lacked" written for ${got}/${lackTargets.length} questions.`, got < lackTargets.length ? 'warn' : 'done');
+      }
+      livePhase('lacked', 1);
 
       // 4) Analysis
       progress('stats', 'Building analysis…', 'run');
@@ -1210,6 +1387,8 @@ DATA: ${JSON.stringify(compact)}`;
               <select id="pp-model" class="p-select"></select></label>
             <button class="p-btn p-btn-primary" id="pp-run">Run analysis →</button>
           </div>
+          <label class="pp-spread"><input type="checkbox" id="pp-spread" ${spreadOn() ? 'checked' : ''} />
+            ⚡ Share the work with a second model of the same provider <span class="pp-muted">(Gemini/Groq free tiers limit requests per model; sharing avoids the 60 s waits)</span></label>
           <details class="pp-vault"><summary>GitHub vault: <b id="pp-vault-name">${esc(vaultRepo())}</b> <span id="pp-vault-status"></span></summary>
             <div class="pp-vault-body">
               <input id="pp-vault-input" class="p-input" value="${esc(vaultRepo())}" placeholder="owner/repo" />
@@ -1239,6 +1418,7 @@ DATA: ${JSON.stringify(compact)}`;
     });
     fillAnalyseModel();
     $id('pp-model').addEventListener('change', (e) => setAnalyseModel(e.target.value));
+    $id('pp-spread').addEventListener('change', (e) => { try { localStorage.setItem(SPREAD_KEY, e.target.checked ? '1' : '0'); } catch { /* storage blocked */ } });
     $id('pp-run').addEventListener('click', runPipeline);
     $id('pp-vault-input').addEventListener('change', (e) => {
       localStorage.setItem(VAULT_KEY, e.target.value.trim() || DEFAULT_VAULT);
@@ -1387,6 +1567,22 @@ DATA: ${JSON.stringify(compact)}`;
   }
 
   /** "Why?" reasons: collapsed to one button (or the chosen reason) until you open it. */
+  /** Colour-coded note per category (same colours as the badges). */
+  const LACK_TITLE = {
+    wrong: '❌ Where you lacked', overconfident: '⚠️ You were sure, but…', lucky: '🍀 Firm this up',
+    unmarked: '❔ Check this', left: '⬜ What you needed',
+  };
+  function lackedBox(x) {
+    if (!x.lacked) return '';
+    return `<div class="pp-lacked pp-lk-${x.bucket}"><b>${LACK_TITLE[x.bucket] || 'Where you lacked'}</b><p>${esc(x.lacked)}</p>${x.fix ? `<p class="pp-fix">🔧 ${esc(x.fix)}</p>` : ''}</div>`;
+  }
+  function solutionBox(x, open) {
+    if (x.solutionText) {
+      return `<details class="pp-mexp" ${open ? 'open' : ''}><summary>📄 Solution (exactly as in the PDF)</summary><p class="pp-verbatim">${esc(x.solutionText)}</p></details>`;
+    }
+    return x.explanation ? `<details class="pp-mexp" ${open ? 'open' : ''}><summary>Explanation (summary)</summary><p>${esc(x.explanation)}</p></details>` : '';
+  }
+
   function reasonChips(x, open) {
     const cur = itemOf(x).reason || '';
     return `<div class="pp-reasons ${open ? 'open' : ''}" data-key="${esc(itemKey(x))}">
@@ -1461,7 +1657,9 @@ DATA: ${JSON.stringify(compact)}`;
         <div class="pp-mquestion">${esc(x.question)}</div>
         ${opts}
         <div class="pp-manswer">Your answer: <b class="${x.response && x.response !== x.key ? 'pp-neg' : ''}">${esc(x.response || '—')}</b> · Correct: <b class="pp-pos">${esc(x.key)}</b>${x.topic ? ` · <span class="pp-muted">${esc(x.topic)}</span>` : ''}</div>
-        ${x.explanation ? `<details class="pp-mexp"><summary>Explanation</summary><p>${esc(x.explanation)}</p></details>` : ''}
+        ${lackedBox(x)}
+        ${x.solutionText && x.explanation ? `<div class="pp-keypoint">💡 ${esc(x.explanation)}</div>` : ''}
+        ${solutionBox(x)}
         ${why}${revisable(x) ? `<div class="pp-mfoot">${revisionLabel(itemOf(x))}</div>` : ''}
       </article>`;
     };
@@ -1568,7 +1766,9 @@ DATA: ${JSON.stringify(compact)}`;
           ${!revealed ? (hasOpts ? '<div class="pp-muted">Tap your answer.</div>' : '<button class="p-btn p-btn-primary" data-pick="">Show answer</button>') : `
             <div class="pp-rev-result ${hasOpts ? (right ? 'pp-pos' : 'pp-neg') : ''}">${hasOpts ? (right ? '✅ Correct' : `❌ The answer is ${esc(x.key)}`) : `Answer: ${esc(x.key)}`}
               <span class="pp-muted"> · in the test you marked ${esc(x.response || 'nothing')}${x.tags.length ? ' (' + esc(x.tags.join(' ')) + ')' : ''}</span></div>
-            ${x.explanation ? `<p class="pp-rev-exp">${esc(x.explanation)}</p>` : ''}
+            ${lackedBox(x)}
+            ${x.explanation ? `<p class="pp-rev-exp">💡 ${esc(x.explanation)}</p>` : ''}
+            ${solutionBox(x)}
             ${x.bucket !== 'left' ? reasonChips(x, true) : ''}
             <div class="pp-rev-grade">
               <button class="p-btn ${hasOpts && !right ? 'p-btn-primary' : 'p-btn-ghost'}" data-grade="0">❌ Missed it</button>

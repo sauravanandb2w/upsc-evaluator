@@ -2697,7 +2697,7 @@ async function callGroq(model, prompt, apiKey, images, useJsonFormat = true) {
   return callLLM(provider, model, prompt, apiKey, images, useJsonFormat);
 }
 
-async function callLLM(provider, model, prompt, apiKey, images, useJsonFormat = true) {
+async function callLLM(provider, model, prompt, apiKey, images, useJsonFormat = true, opts = {}) {
   const cfg = PROVIDERS[provider] || PROVIDERS.groq;
   let userContent;
   if (images && images.length) {
@@ -2706,7 +2706,8 @@ async function callLLM(provider, model, prompt, apiKey, images, useJsonFormat = 
   } else {
     userContent = prompt;
   }
-  const maxTokens = model.includes('pro') ? 8192 : model.includes('8b') ? 4096 : 4500;
+  // opts.maxTokens: long structured replies (Prelims Analyse) need more room; thinking models also spend output tokens on reasoning.
+  const maxTokens = opts.maxTokens || (model.includes('pro') ? 8192 : model.includes('8b') ? 4096 : 4500);
   const payload = {
     model,
     messages: [
@@ -2740,7 +2741,7 @@ async function callLLM(provider, model, prompt, apiKey, images, useJsonFormat = 
     }
     // 400 with response_format → retry without it (some models don't support it)
     if (res.status === 400 && useJsonFormat) {
-      return callLLM(provider, model, prompt, apiKey, images, false);
+      return callLLM(provider, model, prompt, apiKey, images, false, opts);
     }
     if (/decommission|deprecated|no longer supported|model.*not found/i.test(msg)) {
       throw new Error(model + ' is unavailable on ' + (PROVIDERS[provider]?.name || provider) + '. ' + msg.slice(0, 120));
