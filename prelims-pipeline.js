@@ -368,6 +368,7 @@ DATA: ${JSON.stringify(compact)}`;
   async function runPipeline() {
     const P = api();
     const testId = $id('pp-test').value;
+    saveDetailsLocal(testId); // use whatever is in the details form
     const test = P.pGetTests().find((t) => t.id === testId);
     if (!test) { alert('Pick a test first.'); return; }
     const btn = $id('pp-run');
@@ -453,7 +454,7 @@ DATA: ${JSON.stringify(compact)}`;
       progress('stats', 'Building analysis…', 'run');
       const scored = P.scoreTest(test.responses || {}, keys, test.type);
       const analysis = {
-        version: 1, testId: test.id, name: test.name, date: test.date, type: test.type, official: !!test.official,
+        version: 1, testId: test.id, ...detailsOf(test), type: test.type,
         generatedAt: new Date().toISOString(), model: `${setup.provider}/${setup.model}`,
         score: scored.score, total: scored.total,
         files: { qp: `${base}/qp.pdf`, solution: `${base}/solution.pdf` },
@@ -510,7 +511,8 @@ DATA: ${JSON.stringify(compact)}`;
   function indexEntry(a) {
     const o = a.stats.overall;
     return {
-      testId: a.testId, name: a.name, date: a.date, type: a.type, score: a.score, total: a.total,
+      testId: a.testId, name: a.name, date: a.date, type: a.type, series: a.series || '', testNo: a.testNo || '',
+      official: !!a.official, score: a.score, total: a.total,
       counts: { wrong: o.wrong - o.overconfident, overconfident: o.overconfident, lucky: o.lucky, unmarked: o.unmarked, left: o.left },
       generatedAt: a.generatedAt,
     };
@@ -560,7 +562,8 @@ DATA: ${JSON.stringify(compact)}`;
     el.innerHTML = `
       <div class="pp-report">
         <div class="pp-report-head">
-          <div><div class="pp-kicker">${esc(a.type)} · ${esc(a.date)}${a.official ? ' · Official' : ''}</div><h3>${esc(a.name)}</h3></div>
+          <div><div class="pp-kicker">${[a.series, a.testNo && `Test ${a.testNo}`, a.type, a.date, a.official && 'Official'].filter(Boolean).map(esc).join(' · ')}</div><h3>${esc(a.name)}</h3>
+            ${a.syllabus ? `<div class="pp-muted">Syllabus: ${esc(a.syllabus)}</div>` : ''}${a.notes ? `<div class="pp-muted">Notes: ${esc(a.notes)}</div>` : ''}</div>
           <div class="pp-actions">
             <button class="p-btn p-btn-ghost" data-pdf="${esc(a.files.qp)}">📄 QP</button>
             <button class="p-btn p-btn-ghost" data-pdf="${esc(a.files.solution)}">🔑 Solution</button>
@@ -591,6 +594,78 @@ DATA: ${JSON.stringify(compact)}`;
   }
 
   // =====================================================================
+  // Test details (name, date, series, test no., syllabus, official, notes)
+  // =====================================================================
+  const DETAIL_FIELDS = ['name', 'date', 'series', 'testNo', 'syllabus', 'official', 'notes'];
+
+  function detailsOf(t) {
+    return { name: t.name || '', date: t.date || '', series: t.series || '', testNo: t.testNo || '', syllabus: t.syllabus || '', official: !!t.official, notes: t.detailNotes || '' };
+  }
+
+  function renderDetails() {
+    const el = $id('pp-details');
+    const t = api().pGetTests().find((x) => x.id === ($id('pp-test') || {}).value);
+    if (!el) return;
+    if (!t) { el.innerHTML = ''; return; }
+    const d = detailsOf(t);
+    el.innerHTML = `
+      <details class="pp-details" open><summary>Test details <span class="pp-muted">${esc(t.type)} · shown in the analysis and Mistake Book</span></summary>
+        <div class="pp-details-grid">
+          <label>Test name<input id="ppd-name" class="p-input" value="${esc(d.name)}" /></label>
+          <label>Date<input id="ppd-date" type="date" class="p-input" value="${esc(d.date)}" /></label>
+          <label>Test series / institute<input id="ppd-series" class="p-input" value="${esc(d.series)}" placeholder="e.g. Vision IAS, Forum" /></label>
+          <label>Test number<input id="ppd-testNo" class="p-input" value="${esc(d.testNo)}" placeholder="e.g. 7 or FLT-3" /></label>
+          <label class="pp-wide">Syllabus / portion<input id="ppd-syllabus" class="p-input" value="${esc(d.syllabus)}" placeholder="e.g. Polity full + Modern History" /></label>
+          <label class="pp-wide">Notes<textarea id="ppd-notes" class="p-input" rows="2" placeholder="Time taken, how it felt, anything to remember">${esc(d.notes)}</textarea></label>
+          <label class="pp-check"><input id="ppd-official" type="checkbox" ${d.official ? 'checked' : ''} /> Official UPSC paper</label>
+        </div>
+        <button class="p-btn p-btn-ghost" id="ppd-save">Save details</button> <span id="ppd-status" class="pp-muted"></span>
+      </details>`;
+    $id('ppd-save').addEventListener('click', async () => {
+      const status = $id('ppd-status');
+      status.textContent = 'Saving…';
+      try {
+        const saved = saveDetailsLocal(t.id);
+        if (saved.vaultAnalysis) { await pushDetailsToVault(t.id, detailsOf(saved)); status.textContent = '✅ Saved here and in GitHub.'; }
+        else status.textContent = '✅ Saved. It goes to GitHub when you run the analysis.';
+        const sel = $id('pp-test');
+        const keep = sel.value;
+        sel.innerHTML = testOptions();
+        sel.value = keep;
+      } catch (e) { status.textContent = '⛔ ' + e.message; }
+    });
+  }
+
+  /** Copies the details form into this browser's test record and returns the updated test. */
+  function saveDetailsLocal(testId) {
+    const P = api();
+    const tests = P.pGetTests();
+    const t = tests.find((x) => x.id === testId);
+    if (!t || !$id('ppd-name')) return t;
+    t.name = $id('ppd-name').value.trim() || t.name;
+    t.date = $id('ppd-date').value || t.date;
+    t.series = $id('ppd-series').value.trim();
+    t.testNo = $id('ppd-testNo').value.trim();
+    t.syllabus = $id('ppd-syllabus').value.trim();
+    t.detailNotes = $id('ppd-notes').value.trim();
+    t.official = $id('ppd-official').checked;
+    P.pSaveTests(tests);
+    return t;
+  }
+
+  /** Updates details in an existing analysis.json and index.json without re-running the AI. */
+  async function pushDetailsToVault(testId, d) {
+    const a = await loadAnalysis(testId);
+    if (!a) return;
+    DETAIL_FIELDS.forEach((k) => { a[k] = d[k]; });
+    await vaultPut(`tests/${testId}/analysis.json`, textToB64(JSON.stringify(a, null, 1)), `${testId}: details`);
+    const index = await loadIndex(true);
+    const at = index.findIndex((x) => x.testId === testId);
+    if (at >= 0) { index[at] = indexEntry(a); await vaultPut('index.json', textToB64(JSON.stringify(index, null, 1)), `index: ${testId} details`); }
+    cache.set(testId, a);
+  }
+
+  // =====================================================================
   // Analyse Test pane
   // =====================================================================
   function testOptions() {
@@ -616,6 +691,7 @@ DATA: ${JSON.stringify(compact)}`;
         <div class="pp-card"><div class="pp-step-no">1</div><div class="pp-step-body">
           <div class="p-label">Test (from your OMR entries)</div>
           <select id="pp-test" class="p-select" style="width:100%;">${testOptions() || '<option value="">No tests yet: fill the OMR sheet first</option>'}</select>
+          <div id="pp-details"></div>
         </div></div>
         <div class="pp-card"><div class="pp-step-no">2</div><div class="pp-step-body">
           <div class="pp-files">
@@ -640,6 +716,8 @@ DATA: ${JSON.stringify(compact)}`;
       <div id="pp-report"></div>
       <details class="pp-card pp-past" id="pp-past"><summary>📚 Past analyses (from GitHub)</summary><div id="pp-past-list" class="pp-muted">Open to load…</div></details>`;
 
+    renderDetails();
+    $id('pp-test').addEventListener('change', renderDetails);
     ['qp', 'sol'].forEach((k) => {
       $id('pp-' + k).addEventListener('change', (e) => {
         $id(`pp-${k}-name`).textContent = e.target.files[0] ? e.target.files[0].name : 'Choose file';
@@ -729,7 +807,7 @@ DATA: ${JSON.stringify(compact)}`;
       && (!needle || `${x.question} ${x.topic} ${x.explanation} ${x.theme}`.toLowerCase().includes(needle)));
 
     const testOpts = analyses.slice().sort((a, b) => new Date(b.date) - new Date(a.date)).map((a) => ({
-      v: a.testId, label: `${a.name} (${a.date})`, n: all.filter((x) => x.testId === a.testId && x.bucket !== 'solid').length,
+      v: a.testId, label: `${a.series ? a.series + ' · ' : ''}${a.name} (${a.date})`, n: all.filter((x) => x.testId === a.testId && x.bucket !== 'solid').length,
     }));
     const bucketOpts = BOOK_BUCKETS.map((b) => ({ v: b, label: `${BUCKETS[b].icon} ${BUCKETS[b].label}`, n: inTest.filter((x) => x.bucket === b).length, cls: 'pp-b-' + b })).filter((o) => o.n);
     const subjOpts = countBy(inBucket, (x) => x.subject).map(([v, n]) => ({ v, label: v, n, cls: 'pp-tone-' + toneOf(v) }));
@@ -755,7 +833,7 @@ DATA: ${JSON.stringify(compact)}`;
         : '';
       return `<article class="pp-mcard pp-tone-${toneOf(x.subject)}">
         <header><span class="pp-bucket pp-b-${x.bucket}" title="${esc(BUCKETS[x.bucket].hint)}">${BUCKETS[x.bucket].icon} ${BUCKETS[x.bucket].label}</span>
-          <span class="pp-mq">Q${x.q}</span>${tagChips(x)}<span class="pp-mtest">${esc(x.testName)}</span></header>
+          <span class="pp-mq">Q${x.q}</span>${tagChips(x)}<span class="pp-mtest">${esc(x.testName)} · ${esc(x.testDate)}</span></header>
         <div class="pp-mquestion">${esc(x.question || '(question text not found in the PDF)')}</div>
         ${opts}
         <div class="pp-manswer">Your answer: <b class="${x.response && x.response !== x.key ? 'pp-neg' : ''}">${esc(x.response || '—')}</b> · Correct: <b class="pp-pos">${esc(x.key)}</b>${x.topic ? ` · <span class="pp-muted">${esc(x.topic)}</span>` : ''}</div>

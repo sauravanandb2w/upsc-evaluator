@@ -41,6 +41,15 @@
 .pp-vault-body { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 8px; }
 .pp-vault-body .p-input { flex: 1; min-width: 200px; }
 
+/* Test details */
+.pp-details { margin-top: 8px; font-size: 13px; }
+.pp-details summary { cursor: pointer; font-weight: 600; }
+.pp-details-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 8px 0; }
+.pp-details-grid label { display: flex; flex-direction: column; gap: 3px; font-size: 11px; color: var(--text-muted); }
+.pp-details-grid .pp-wide { grid-column: 1 / -1; }
+.pp-details-grid .pp-check { flex-direction: row; align-items: center; gap: 6px; color: var(--text); font-size: 13px; }
+@media (max-width: 760px) { .pp-details-grid { grid-template-columns: 1fr; } }
+
 /* Progress */
 .pp-progress { display: flex; flex-direction: column; gap: 4px; margin: 4px 0 12px; }
 .pp-step { font-size: 13px; padding: 6px 10px; border-radius: 8px; background: var(--section-bg); }
