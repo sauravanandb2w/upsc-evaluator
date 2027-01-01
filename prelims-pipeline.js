@@ -1478,7 +1478,7 @@ DATA: ${JSON.stringify(compact)}`;
   // =====================================================================
   const cache = new Map();
   let indexCache = null;
-  const mb = { test: '', bucket: '', subject: '', theme: '', tag: '', reason: '', rev: '', sort: 'subject', q: '' };
+  const mb = { test: '', bucket: '', subject: '', theme: '', topic: '', tag: '', reason: '', rev: '', sort: 'test', q: '', open: null };
 
   async function loadIndex(force) {
     if (!indexCache || force) indexCache = (await vaultGetJson('index.json')) || [];
@@ -1690,9 +1690,9 @@ DATA: ${JSON.stringify(compact)}`;
 
   const REV_FILTERS = { due: 'Due today', new: 'Not revised yet', learning: 'In progress', mastered: 'Mastered 🏆' };
   const TAG_FILTERS = { E3: 'E3 · Sure', E2: 'E2 · 50:50', E1: 'E1 · 1 of 3', E0: 'E0 · Pure guess', untagged: 'No tag', T: 'Used a trick (T)', R: 'Revised answer (R)' };
-  const SORTS = { subject: 'Group by subject', test: 'By test, question order', newest: 'Newest test first' };
+  const SORTS = { test: 'Group by test (fold / unfold)', subject: 'Group by subject', flat: 'One list, newest test first' };
   /** Filter state per book (so each book remembers its own filters). */
-  const qb = { test: '', bucket: '', subject: '', theme: '', tag: '', reason: '', rev: '', inbook: '', sort: 'subject', q: '' };
+  const qb = { test: '', bucket: '', subject: '', theme: '', topic: '', tag: '', reason: '', rev: '', inbook: '', sort: 'test', q: '', open: null };
   const bookState = (mode) => (mode === 'mistake' ? mb : qb);
 
   /** Sources ("what to refer") and your own note, shown on every card. */
@@ -1770,11 +1770,12 @@ DATA: ${JSON.stringify(compact)}`;
       && (skip === 'bucket' || !st.bucket || x.bucket === st.bucket)
       && (skip === 'subject' || !st.subject || x.subject === st.subject)
       && (skip === 'theme' || !st.theme || x.theme === st.theme)
+      && (skip === 'topic' || !st.topic || (x.topic || '') === st.topic)
       && (skip === 'tag' || !st.tag || tagMatch(x, st.tag))
       && (skip === 'reason' || !st.reason || reasonOf(x) === st.reason)
       && (skip === 'rev' || !isMB || !st.rev || revOf(x) === st.rev)
       && (skip === 'inbook' || isMB || !st.inbook || (st.inbook === 'yes') === inMistakeBook(x))
-      && (!needle || `${x.question} ${x.topic} ${x.explanation} ${x.theme} ${x.lacked || ''} ${x.solutionText || ''} ${itemOf(x).note || ''} ${(itemOf(x).refs || []).map((r) => r.text).join(' ')}`.toLowerCase().includes(needle));
+      && (!needle || `${x.subject} ${x.theme} ${x.topic} ${x.testName} ${x.question} ${x.explanation} ${x.lacked || ''} ${x.solutionText || ''} ${itemOf(x).note || ''} ${(itemOf(x).refs || []).map((r) => r.text).join(' ')}`.toLowerCase().includes(needle));
     const shown = all.filter((x) => pass(x));
     const dueShown = isMB ? shown.filter((x) => isDue(itemOf(x), today)) : [];
 
@@ -1787,6 +1788,9 @@ DATA: ${JSON.stringify(compact)}`;
     const subjSel = `<option value="">All subjects</option>` + subjects.map(([v, n]) => opt(v, v, n, st.subject)).join('');
     const themes = st.subject ? countBy(all.filter((x) => pass(x, 'theme')), (x) => x.theme) : [];
     const themeSel = `<option value="">${st.subject ? 'All themes' : 'Pick a subject first'}</option>` + themes.map(([v, n]) => opt(v, v, n, st.theme)).join('');
+    // Topics are specific (e.g. "Finance Commission"); listed for the current subject/theme, or all if none picked.
+    const topics = countBy(all.filter((x) => pass(x, 'topic') && x.topic), (x) => x.topic).sort((a, b) => a[0].localeCompare(b[0]));
+    const topicSel = `<option value="">All topics (${topics.length})</option>` + topics.map(([v, n]) => opt(v, v, n, st.topic)).join('');
     const tagSel = `<option value="">Any confidence</option>` + Object.entries(TAG_FILTERS).map(([v, l]) => opt(v, l, count('tag', (x) => tagMatch(x, v)), st.tag)).join('');
     const reasonSel = `<option value="">Any reason</option>` + Object.entries(REASONS).map(([v, r]) => opt(v, `${r.icon} ${r.short}`, count('reason', (x) => reasonOf(x) === v), st.reason)).join('')
       + opt('none', 'No reason yet', count('reason', (x) => reasonOf(x) === 'none'), st.reason);
@@ -1798,7 +1802,7 @@ DATA: ${JSON.stringify(compact)}`;
     const catChips = [['', isMB ? '📕 Everything here' : '🗂️ All questions', all.filter((x) => pass(x, 'bucket')).length],
       ...present.map((b) => [b, `${BUCKETS[b].icon} ${BUCKETS[b].label}`, count('bucket', (x) => x.bucket === b)])]
       .map(([v, label, n]) => `<button class="pp-chip pp-cat ${v ? 'pp-b-' + v : ''} ${st.bucket === v ? 'active' : ''}" data-f="bucket" data-v="${v}">${label} <span>${n}</span></button>`).join('');
-    const activeFilters = ['test', 'bucket', 'subject', 'theme', 'tag', 'reason', 'rev', 'inbook', 'q'].filter((k) => st[k]).length;
+    const activeFilters = ['test', 'bucket', 'subject', 'theme', 'topic', 'tag', 'reason', 'rev', 'inbook', 'q'].filter((k) => st[k]).length;
 
     const card = (x) => {
       const inMB = inMistakeBook(x);
@@ -1825,7 +1829,29 @@ DATA: ${JSON.stringify(compact)}`;
 
     let body = '';
     if (!shown.length) body = `<div class="pp-card pp-muted" style="padding:16px;">${all.length ? 'Nothing matches these filters. <button class="pp-link" data-mb-clear="1">Clear filters</button>' : (isMB ? 'Your Mistake Book is empty. Add questions from the 🗂️ Question Book.' : 'No analysed tests yet. Use 🧪 Analyse first.')}</div>`;
-    else if ((st.sort || 'subject') === 'subject') {
+    else if ((st.sort || 'test') === 'test') {
+      // One fold-out section per test (newest first), questions in paper order inside.
+      const byTest = new Map();
+      shown.forEach((x) => { if (!byTest.has(x.testId)) byTest.set(x.testId, []); byTest.get(x.testId).push(x); });
+      const meta = new Map(analyses.map((a) => [a.testId, a]));
+      const ids = [...byTest.keys()].sort((a, b) => String((meta.get(b) || {}).date).localeCompare(String((meta.get(a) || {}).date)));
+      // Which sections are open: remembered per book; first time, the newest test (or the only one) is open.
+      if (!st.open) st.open = new Set(ids.slice(0, 1));
+      const filtered = activeFilters > 0;
+      body = ids.map((id) => {
+        const a = meta.get(id) || {};
+        const list = byTest.get(id).sort((x, y) => x.q - y.q);
+        const chips = BOOK_BUCKETS.map((b) => [b, list.filter((x) => x.bucket === b).length]).filter(([, n]) => n)
+          .map(([b, n]) => `<span class="pp-tg-chip pp-b-${b}">${BUCKETS[b].icon} ${n}</span>`).join('');
+        const open = filtered || ids.length === 1 || st.open.has(id);
+        return `<details class="pp-testgroup" data-test="${esc(id)}" ${open ? 'open' : ''}>
+          <summary><span class="pp-tg-name">${esc(a.series ? a.series + ' · ' : '')}${esc(a.name || id)}</span>
+            <span class="pp-muted">${esc(a.date || '')}${a.testNo ? ' · Test ' + esc(a.testNo) : ''} · ${list.length} question${list.length === 1 ? '' : 's'}</span>
+            <span class="pp-tg-chips">${chips}</span></summary>
+          <div class="pp-mgrid">${list.map(card).join('')}</div>
+        </details>`;
+      }).join('');
+    } else if (st.sort === 'subject') {
       const groups = new Map();
       shown.forEach((x) => {
         if (!groups.has(x.subject)) groups.set(x.subject, new Map());
@@ -1842,9 +1868,7 @@ DATA: ${JSON.stringify(compact)}`;
               <div class="pp-mgrid">${list.sort((a, b) => BOOK_BUCKETS.indexOf(a.bucket) - BOOK_BUCKETS.indexOf(b.bucket) || a.q - b.q).map(card).join('')}</div></div>`).join('')}
         </section>`).join('');
     } else {
-      const sorted = shown.slice().sort((a, b) => st.sort === 'newest'
-        ? String(b.testDate).localeCompare(String(a.testDate)) || a.q - b.q
-        : String(a.testDate).localeCompare(String(b.testDate)) || String(a.testId).localeCompare(String(b.testId)) || a.q - b.q);
+      const sorted = shown.slice().sort((a, b) => String(b.testDate).localeCompare(String(a.testDate)) || String(a.testId).localeCompare(String(b.testId)) || a.q - b.q);
       body = `<div class="pp-mgrid">${sorted.map(card).join('')}</div>`;
     }
 
@@ -1868,13 +1892,14 @@ DATA: ${JSON.stringify(compact)}`;
           <label>Test<select data-dd="test" class="p-select">${testSel}</select></label>
           <label>Subject<select data-dd="subject" class="p-select">${subjSel}</select></label>
           <label>Theme<select data-dd="theme" class="p-select" ${st.subject ? '' : 'disabled'}>${themeSel}</select></label>
+          <label>Topic<select data-dd="topic" class="p-select">${topicSel}</select></label>
           <label>Confidence<select data-dd="tag" class="p-select">${tagSel}</select></label>
           <label>Why wrong<select data-dd="reason" class="p-select">${reasonSel}</select></label>
           ${thirdSel}
           <label>Sort<select data-dd="sort" class="p-select">${sortSel}</select></label>
         </div>
         <div class="pp-dd-foot">
-          <input data-search="1" class="p-input" placeholder="Search question, topic, solution, notes, sources…" value="${esc(st.q)}" />
+          <input data-search="1" class="p-input" placeholder="Search by subject, topic, question, solution, notes, sources…" value="${esc(st.q)}" />
           <span class="pp-muted">Showing <b>${shown.length}</b>${isMB ? ` · ${dueShown.length} due for revision` : ''}</span>
           ${activeFilters ? '<button class="p-btn p-btn-ghost" data-mb-clear="1">✕ Clear filters</button>' : ''}
         </div>
@@ -1901,7 +1926,7 @@ DATA: ${JSON.stringify(compact)}`;
       const cat = e.target.closest('.pp-cat');
       if (cat) { st.bucket = cat.dataset.v; redraw(); return; }
       if (e.target.closest('[data-mb-clear]')) {
-        Object.assign(st, { test: '', bucket: '', subject: '', theme: '', tag: '', reason: '', rev: '', inbook: '', q: '' });
+        Object.assign(st, { test: '', bucket: '', subject: '', theme: '', topic: '', tag: '', reason: '', rev: '', inbook: '', q: '' });
         redraw(); return;
       }
       if (e.target.closest('[data-act="refresh"]')) { renderBook(el.__book.mode, true); return; }
@@ -1960,7 +1985,12 @@ DATA: ${JSON.stringify(compact)}`;
     el.addEventListener('change', (e) => {
       const st = stOf();
       const dd = e.target.closest('[data-dd]');
-      if (dd) { st[dd.dataset.dd] = dd.value; if (dd.dataset.dd === 'subject') st.theme = ''; redraw(); return; }
+      if (dd) {
+        st[dd.dataset.dd] = dd.value;
+        if (dd.dataset.dd === 'subject') { st.theme = ''; st.topic = ''; }
+        if (dd.dataset.dd === 'theme') st.topic = '';
+        redraw(); return;
+      }
       if (e.target.matches('[data-ed-subject]')) {
         // Editor: theme list follows the subject
         const card = e.target.closest('.pp-mcard');
@@ -1970,6 +2000,14 @@ DATA: ${JSON.stringify(compact)}`;
         themeSel.innerHTML = (tax[e.target.value] || ['General']).map((t) => `<option>${esc(t)}</option>`).join('');
       }
     });
+    // Remember which test sections you opened or closed.
+    el.addEventListener('toggle', (e) => {
+      const d = e.target;
+      if (!d.matches || !d.matches('.pp-testgroup')) return;
+      const st = stOf();
+      if (!st.open) st.open = new Set();
+      if (d.open) st.open.add(d.dataset.test); else st.open.delete(d.dataset.test);
+    }, true);
     el.addEventListener('input', (e) => {
       if (!e.target.matches('[data-search]')) return;
       const st = stOf();
