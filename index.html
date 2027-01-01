@@ -1173,7 +1173,10 @@
         <button id="clearHistoryBtn" class="btn-secondary">Clear All History</button>
         <button id="importHistoryBtn" class="btn-ghost">Import backup</button>
         <button id="exportHistoryBtn" class="btn-ghost">Export full backup</button>
+        <!-- Wired by prelims-pipeline.js: copies older evaluations (and their page images) to the private vault. -->
+        <button id="syncMainsBtn" class="btn-primary" type="button">⬆️ Sync to GitHub</button>
       </div>
+      <div id="syncMainsStatus" class="hint" style="margin-top: 6px;"></div>
       <input type="file" id="importHistoryInput" class="file-input-hidden" accept="application/json,.json" />
       <div id="importStatus" class="hint" style="margin-top: 8px;">Same JSON as Settings → Full backup. Cross-device steps: <a href="HOW_TO_USE.md" target="_blank">HOW_TO_USE.md</a>.</div>
     </div>
@@ -3004,6 +3007,7 @@ $('evalBtn').addEventListener('click', async () => {
     const imageUrls = [];
     let imagesFallback = isVision ? rawImages : [];
     let vaultFiles = [];
+    let vaultSynced = false;
     const vault = window.PrelimsVault;
     const entry = {
       ts,
@@ -3021,6 +3025,7 @@ $('evalBtn').addEventListener('click', async () => {
       try {
         $('status').innerHTML = '<span class="spinner"></span>Saving answer + evaluation to GitHub…';
         vaultFiles = await vault.saveMainsEvaluation(ts, { ...entry, vaultFiles: [] }, isVision ? uploadedFiles : []);
+        vaultSynced = true;
         if (vaultFiles.length) imagesFallback = []; // the original file is in GitHub; no need to keep page images here
       } catch (err) {
         console.warn('Vault save failed; keeping page images in this browser.', err);
@@ -3033,6 +3038,7 @@ $('evalBtn').addEventListener('click', async () => {
       imageUrls,      // older entries: public GitHub raw URLs
       images: imagesFallback.filter(Boolean), // page images kept in this browser (no token / upload failed)
       vaultFiles,     // original answer PDF / photos in the private vault
+      vaultSynced,    // evaluation.json is in the vault (else History → Sync to GitHub picks it up)
     });
     updateSrs(question, lastResult.total_score, maxMarks);
 

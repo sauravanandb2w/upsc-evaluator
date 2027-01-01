@@ -382,8 +382,64 @@
     return paths;
   }
 
+  /** data:image/...;base64,... → { ext, b64 } */
+  function dataUrlParts(dataUrl) {
+    const m = /^data:image\/(\w+);base64,(.*)$/.exec(String(dataUrl || ''));
+    return m ? { ext: m[1] === 'jpeg' ? 'jpg' : m[1], b64: m[2] } : null;
+  }
+
+  /**
+   * Mains: copies older History entries (saved only in this browser) to the vault.
+   * Page images kept in the browser (base64) or in the public repo (imageUrls) are moved into the private vault.
+   * Writes mains/<ts>/evaluation.json per entry and updates mains/index.json once at the end.
+   */
+  async function syncMainsHistory(statusEl) {
+    const say = (t) => { if (statusEl) statusEl.textContent = t; };
+    const history = loadHistory();
+    const todo = history.filter((e) => e && e.ts && !e.vaultSynced && !(e.vaultFiles && e.vaultFiles.length));
+    if (!todo.length) { say('✅ Everything is already in GitHub.'); return 0; }
+    const index = (await vaultGetJson('mains/index.json')) || [];
+    let done = 0;
+    for (const e of todo) {
+      say(`Saving ${done + 1}/${todo.length}…`);
+      const base = `mains/${e.ts}`;
+      const paths = [];
+      const pages = [];
+      (e.imageUrls || []).forEach((url, i) => pages.push({ url, b64: (e.images || [])[i] }));
+      if (!pages.length) (e.images || []).forEach((b64) => pages.push({ b64 }));
+      for (let i = 0; i < pages.length; i++) {
+        let part = dataUrlParts(pages[i].b64);
+        if (!part && pages[i].url) {
+          try {
+            const res = await fetch(pages[i].url);
+            if (res.ok) part = { ext: 'jpg', b64: bufToB64(await res.arrayBuffer()) };
+          } catch { /* public image gone: skip it */ }
+        }
+        if (!part) continue;
+        const path = `${base}/page-${i + 1}.${part.ext}`;
+        await vaultPut(path, part.b64, `mains ${e.ts}: page ${i + 1} (synced)`);
+        paths.push(path);
+      }
+      const record = { ...e, images: [], imageUrls: [], vaultFiles: paths };
+      await vaultPut(`${base}/evaluation.json`, textToB64(JSON.stringify(record, null, 1)), `mains ${e.ts}: evaluation (synced)`);
+      const row = {
+        ts: e.ts, date: new Date(e.ts).toISOString().slice(0, 10), paper: e.paper, maxMarks: e.maxMarks,
+        question: String(e.question || '').slice(0, 200), score: e.score, grade: e.grade, files: paths,
+      };
+      const at = index.findIndex((x) => x.ts === e.ts);
+      if (at >= 0) index[at] = row; else index.push(row);
+      // Free this browser's storage: the pages now live in the vault.
+      Object.assign(e, { vaultFiles: paths, vaultSynced: true, images: [], imageUrls: paths.length ? [] : (e.imageUrls || []) });
+      saveHistory(history);
+      done++;
+    }
+    await vaultPut('mains/index.json', textToB64(JSON.stringify(index, null, 1)), `mains index: synced ${done}`);
+    say(`✅ Synced ${done} evaluation${done === 1 ? '' : 's'} to ${vaultRepo()}/mains/.`);
+    return done;
+  }
+
   // Used by the Mains evaluator in index.html.
-  window.PrelimsVault = { saveMainsEvaluation, openVaultFile, repo: vaultRepo };
+  window.PrelimsVault = { saveMainsEvaluation, syncMainsHistory, openVaultFile, repo: vaultRepo };
 
   // =====================================================================
   // PDF + LLM extraction
@@ -1503,6 +1559,25 @@ DATA: ${JSON.stringify(compact)}`;
       const syncCount = () => { numQ.value = api().qCount(typeSel.value); };
       typeSel.addEventListener('change', syncCount);
       syncCount();
+    }
+
+    // Mains History: "⬆️ Sync to GitHub" for evaluations saved only in this browser.
+    const syncMains = $id('syncMainsBtn');
+    if (syncMains) {
+      const label = () => {
+        const n = loadHistory().filter((e) => e && e.ts && !e.vaultSynced && !(e.vaultFiles && e.vaultFiles.length)).length;
+        syncMains.textContent = n ? `⬆️ Sync ${n} to GitHub` : '✅ All in GitHub';
+        syncMains.disabled = !n;
+      };
+      label();
+      document.querySelectorAll('[data-view="history"]').forEach((b) => b.addEventListener('click', label));
+      syncMains.addEventListener('click', async () => {
+        syncMains.disabled = true;
+        try { await syncMainsHistory($id('syncMainsStatus')); }
+        catch (err) { $id('syncMainsStatus').textContent = '⛔ ' + err.message + ' (what finished so far is saved; click again to continue)'; }
+        label();
+        if (typeof renderHistory === 'function') renderHistory();
+      });
     }
 
     // "⋯ More" toggles the row of less-used tabs; it stays highlighted while one of them is open.
