@@ -439,3 +439,18 @@ button.pp-weak-item:hover { outline: 2px solid var(--danger); }
 .pp-star:hover { transform: scale(1.15); }
 .pp-star.on { color: #f5b301; }
 .pp-star-chip.active { background: #fff4cc; border-color: #f5b301; color: #7a5a00; }
+.pp-bms { display: inline-flex; gap: 2px; margin-right: 4px; }
+.pp-bms .pp-star { font-size: 16px; padding: 0 2px; }
+.pp-bms .pp-star:not(.on) { filter: grayscale(1); opacity: .35; }
+.pp-bms .pp-star[data-bm="star"]:not(.on) { filter: none; opacity: .6; }
+.pp-bm-chips { display: inline-flex; flex-wrap: wrap; gap: 6px; }
+
+/* Your own "Why wrong" reasons */
+.pp-reason-wrap { display: inline-flex; align-items: center; }
+.pp-reason-custom { border-style: dashed; }
+.pp-reason-del { border: 0; background: none; color: var(--text-muted); cursor: pointer; font-size: 13px; padding: 0 4px 0 1px; }
+.pp-reason-del:hover { color: #d33; }
+.pp-reason-new { color: var(--primary); border-style: dashed; }
+.pp-reason-form { display: inline-flex; flex-wrap: wrap; gap: 6px; align-items: center; width: 100%; margin-top: 4px; }
+.pp-reason-form[hidden] { display: none; }
+.pp-reason-form .p-input, .pp-reason-form .p-select { padding: 4px 8px; font-size: 12px; width: auto; }

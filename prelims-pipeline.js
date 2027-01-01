@@ -257,7 +257,12 @@
     Object.entries((b && b.items) || {}).forEach(([k, v]) => {
       if (!items[k] || (v.at || 0) >= (items[k].at || 0)) items[k] = v;
     });
-    return { version: 1, items };
+    // Your own "Why wrong" reasons: newest edit of each wins (deleted ones stay as {deleted:true} so deletes sync).
+    const reasons = { ...((a && a.reasons) || {}) };
+    Object.entries((b && b.reasons) || {}).forEach(([k, v]) => {
+      if (!reasons[k] || (v.at || 0) >= (reasons[k].at || 0)) reasons[k] = v;
+    });
+    return { version: 1, items, reasons };
   }
 
   /**
@@ -1826,6 +1831,8 @@ DATA: ${JSON.stringify(compact)}`;
   const REF_TYPES = {
     notebook: '📓 My notebook', lecture: '🎥 Lecture / video', book: '📘 Book', web: '🌐 Website', pyq: '📝 PYQ', other: '➕ Other',
   };
+  /** Bookmark kinds: [field in mistake-progress.json, icon when on, name, icon when off]. "star" is the original bookmark. */
+  const BOOKMARKS = [['star', '⭐', 'Important', '☆'], ['bmFact', '📌', 'Fact', '📌'], ['bmConcept', '💡', 'Concept', '💡']];
   const EDIT_FIELDS = ['question', 'explanation', 'lacked', 'fix', 'subject', 'theme', 'topic', 'solutionText'];
 
   /** Default: everything except "sure & correct" belongs in the Mistake Book; your override wins. */
@@ -1903,6 +1910,14 @@ DATA: ${JSON.stringify(compact)}`;
     const text = { pending: 'Unsaved changes…', saving: 'Saving to GitHub…', saved: '✅ Saved', error: '⛔ Not saved: ' + (msg || '') }[state] || '';
     document.querySelectorAll('.pp-save-status').forEach((el) => { el.textContent = text; el.dataset.state = state; });
   }
+  function patchReasons(id, patch) {
+    mprog.reasons = mprog.reasons || {};
+    mprog.reasons[id] = { ...(mprog.reasons[id] || {}), ...patch, at: Date.now() };
+    mprogDirty = true;
+    setSaveStatus('pending');
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(saveMprog, 1500);
+  }
   function patchItem(x, patch) {
     const k = itemKey(x);
     mprog.items[k] = { ...(mprog.items[k] || {}), ...patch, at: Date.now() };
@@ -1973,18 +1988,69 @@ DATA: ${JSON.stringify(compact)}`;
     return x.explanation ? `<details class="pp-mexp" ${open ? 'open' : ''}><summary>Explanation (summary)</summary><p>${esc(x.explanation)}</p></details>` : '';
   }
 
-  function reasonChips(x, open) {
-    const cur = itemOf(x).reason || '';
-    return `<div class="pp-reasons ${open ? 'open' : ''}" data-key="${esc(itemKey(x))}">
-      <button class="pp-reason-toggle" type="button">${cur ? `${REASONS[cur].icon} ${esc(REASONS[cur].short)} <span class="pp-muted">change</span>` : '＋ Why did I get it wrong?'}</button>
-      <span class="pp-reason-list">${Object.entries(REASONS).map(([id, r]) =>
-        `<button class="pp-reason ${cur === id ? 'active' : ''}" data-reason="${id}" title="${esc(r.label)}">${r.icon} ${esc(r.short)}</button>`).join('')}</span></div>`;
+  /** Built-in reasons + the ones you added (shared by every question, saved in mistake-progress.json). */
+  function allReasons() {
+    const out = { ...REASONS };
+    Object.entries((mprog && mprog.reasons) || {}).forEach(([id, r]) => { if (r && !r.deleted) out[id] = { ...r, custom: true }; });
+    return out;
   }
-  function refreshReasonRow(row, x) {
+  const reasonLabel = (id) => {
+    const r = allReasons()[id];
+    return r ? `${r.icon} ${esc(r.short)}` : '🏷️ (removed reason)';
+  };
+  function reasonChipsInner(x) {
     const cur = itemOf(x).reason || '';
-    row.querySelectorAll('.pp-reason').forEach((b) => b.classList.toggle('active', b.dataset.reason === cur));
-    row.querySelector('.pp-reason-toggle').innerHTML = cur ? `${REASONS[cur].icon} ${esc(REASONS[cur].short)} <span class="pp-muted">change</span>` : '＋ Why did I get it wrong?';
-    row.classList.remove('open');
+    return `<button class="pp-reason-toggle" type="button">${cur ? `${reasonLabel(cur)} <span class="pp-muted">change</span>` : '＋ Why did I get it wrong?'}</button>
+      <span class="pp-reason-list">${Object.entries(allReasons()).map(([id, r]) =>
+        `<span class="pp-reason-wrap"><button class="pp-reason ${cur === id ? 'active' : ''} ${r.custom ? 'pp-reason-custom' : ''}" data-reason="${esc(id)}" title="${esc(r.label || r.short)}">${esc(r.icon)} ${esc(r.short)}</button>${r.custom ? `<button class="pp-reason-del" data-reason-del="${esc(id)}" title="Delete this reason everywhere">×</button>` : ''}</span>`).join('')}
+        <button class="pp-reason pp-reason-new" data-reason-new="1" title="Add your own reason; it appears on every question">＋ New reason</button>
+        <span class="pp-reason-form" hidden>
+          <input class="p-input" data-rf="icon" maxlength="4" placeholder="🏷️" style="width:52px;" />
+          <input class="p-input" data-rf="short" maxlength="30" placeholder="e.g. Didn't read options" />
+          <select class="p-select" data-rf="kind"><option value="knowledge">📚 Knowledge</option><option value="technique">🎯 Technique</option></select>
+          <button class="p-btn p-btn-primary" data-reason-add="1">Add</button>
+        </span></span>`;
+  }
+  function reasonChips(x, open) {
+    return `<div class="pp-reasons ${open ? 'open' : ''}" data-key="${esc(itemKey(x))}">${reasonChipsInner(x)}</div>`;
+  }
+  function refreshReasonRow(row, x, keepOpen) {
+    row.innerHTML = reasonChipsInner(x);
+    row.classList.toggle('open', !!keepOpen);
+  }
+  /** Click inside a "Why wrong" row (book cards and Revise). Returns true if it handled the click. */
+  function handleReasonClick(e, row, x) {
+    if (e.target.closest('.pp-reason-toggle')) { row.classList.toggle('open'); return true; }
+    if (e.target.closest('[data-reason-new]')) {
+      const f = row.querySelector('.pp-reason-form');
+      f.hidden = !f.hidden;
+      if (!f.hidden) f.querySelector('[data-rf="short"]').focus();
+      return true;
+    }
+    if (e.target.closest('[data-rf]')) return true;
+    if (e.target.closest('[data-reason-add]')) {
+      const v = (k) => row.querySelector(`[data-rf="${k}"]`).value.trim();
+      const short = v('short');
+      if (!short) { row.querySelector('[data-rf="short"]').focus(); return true; }
+      const existing = Object.entries(allReasons()).find(([, r]) => r.short.toLowerCase() === short.toLowerCase());
+      const id = existing ? existing[0] : 'c_' + Date.now().toString(36);
+      if (!existing) patchReasons(id, { icon: v('icon') || '🏷️', short, label: short, kind: v('kind') || 'knowledge' });
+      patchItem(x, { reason: id });
+      refreshReasonRow(row, x, false);
+      return true;
+    }
+    const del = e.target.closest('[data-reason-del]');
+    if (del) {
+      const r = allReasons()[del.dataset.reasonDel];
+      if (r && confirm(`Delete the reason "${r.short}" from every question?`)) {
+        patchReasons(del.dataset.reasonDel, { deleted: true });
+        refreshReasonRow(row, x, true);
+      }
+      return true;
+    }
+    const btn = e.target.closest('.pp-reason');
+    if (btn) { patchItem(x, { reason: itemOf(x).reason === btn.dataset.reason ? '' : btn.dataset.reason }); refreshReasonRow(row, x, false); return true; }
+    return false;
   }
 
   /** "B · 2 only" (option letter + its text when we have it). */
@@ -2093,9 +2159,9 @@ DATA: ${JSON.stringify(compact)}`;
     };
     const tagMatch = (x, t) => (t === 'T' || t === 'R' ? x.tags.includes(t) : levelOf(x.tags) === t);
     const needle = st.q.trim().toLowerCase();
-    const starred = (x) => !!itemOf(x).star;
+    const marked = (x, kind) => BOOKMARKS.some(([k]) => (!kind || kind === 'any' || kind === k) && itemOf(x)[k]);
     const pass = (x, skip) =>
-      (skip === 'star' || !st.star || starred(x))
+      (skip === 'star' || !st.star || marked(x, st.star))
       && (skip === 'test' || !st.test || x.testId === st.test)
       && (skip === 'bucket' || !st.bucket || x.bucket === st.bucket)
       && (skip === 'subject' || !st.subject || x.subject === st.subject)
@@ -2122,7 +2188,7 @@ DATA: ${JSON.stringify(compact)}`;
     const topics = countBy(all.filter((x) => pass(x, 'topic') && x.topic), (x) => x.topic).sort((a, b) => a[0].localeCompare(b[0]));
     const topicSel = `<option value="">All topics (${topics.length})</option>` + topics.map(([v, n]) => opt(v, v, n, st.topic)).join('');
     const tagSel = `<option value="">Any confidence</option>` + Object.entries(TAG_FILTERS).map(([v, l]) => opt(v, l, count('tag', (x) => tagMatch(x, v)), st.tag)).join('');
-    const reasonSel = `<option value="">Any reason</option>` + Object.entries(REASONS).map(([v, r]) => opt(v, `${r.icon} ${r.short}`, count('reason', (x) => reasonOf(x) === v), st.reason)).join('')
+    const reasonSel = `<option value="">Any reason</option>` + Object.entries(allReasons()).map(([v, r]) => opt(v, `${r.icon} ${r.short}`, count('reason', (x) => reasonOf(x) === v), st.reason)).join('')
       + opt('none', 'No reason yet', count('reason', (x) => reasonOf(x) === 'none'), st.reason);
     const thirdSel = isMB
       ? `<label>Revision<select data-dd="rev" class="p-select"><option value="">Any revision status</option>${Object.entries(REV_FILTERS).map(([v, l]) => opt(v, l, count('rev', (x) => revOf(x) === v), st.rev)).join('')}</select></label>`
@@ -2132,14 +2198,18 @@ DATA: ${JSON.stringify(compact)}`;
     const catChips = [['', isMB ? '📕 Everything here' : '🗂️ All questions', all.filter((x) => pass(x, 'bucket')).length],
       ...present.map((b) => [b, `${BUCKETS[b].icon} ${BUCKETS[b].label}`, count('bucket', (x) => x.bucket === b)])]
       .map(([v, label, n]) => `<button class="pp-chip pp-cat ${v ? 'pp-b-' + v : ''} ${st.bucket === v ? 'active' : ''}" data-f="bucket" data-v="${v}">${label} <span>${n}</span></button>`).join('')
-      + `<button class="pp-chip pp-star-chip ${st.star ? 'active' : ''}" data-star-filter="1" title="Show only bookmarked questions">${st.star ? '⭐' : '☆'} Bookmarked <span>${count('star', starred)}</span></button>`;
+      + `<span class="pp-bm-chips">${[['any', '🔖 All bookmarks', 'Any bookmark'], ...BOOKMARKS.map(([k, icon, label]) => [k, `${icon} ${label}`, label])]
+        .map(([k, text, title]) => `<button class="pp-chip pp-star-chip ${st.star === k ? 'active' : ''}" data-star-filter="${k}" title="Show only: ${esc(title)}">${text} <span>${count('star', (x) => marked(x, k))}</span></button>`).join('')}</span>`;
     const activeFilters = ['star', 'test', 'bucket', 'subject', 'theme', 'topic', 'tag', 'reason', 'rev', 'inbook', 'q'].filter((k) => st[k]).length;
 
     const card = (x) => {
       const inMB = inMistakeBook(x);
       const why = x.bucket !== 'left' && x.bucket !== 'solid' ? reasonChips(x) : '';
-      const on = starred(x);
-      const head = `<header><button class="pp-star ${on ? 'on' : ''}" data-act="star" title="${on ? 'Remove bookmark' : 'Bookmark this question'}" aria-pressed="${on}">${on ? '⭐' : '☆'}</button><span class="pp-bucket pp-b-${x.bucket}" title="${esc(BUCKETS[x.bucket].hint)}">${BUCKETS[x.bucket].icon} ${BUCKETS[x.bucket].label}</span>
+      const bms = `<span class="pp-bms">${BOOKMARKS.map(([k, icon, label, off]) => {
+        const on = !!itemOf(x)[k];
+        return `<button class="pp-star ${on ? 'on' : ''}" data-act="bm" data-bm="${k}" title="${on ? 'Remove' : 'Add'} bookmark: ${esc(label)}" aria-pressed="${on}">${on ? icon : off}</button>`;
+      }).join('')}</span>`;
+      const head = `<header>${bms}<span class="pp-bucket pp-b-${x.bucket}" title="${esc(BUCKETS[x.bucket].hint)}">${BUCKETS[x.bucket].icon} ${BUCKETS[x.bucket].label}</span>
           <span class="pp-mq">Q${x.q}</span>${tagChips(x)}${!isMB && inMB ? '<span class="pp-inbook">📕 In Mistake Book</span>' : ''}${x.edited ? '<span class="pp-edited" title="You edited this card">✏️ edited</span>' : ''}
           <span class="pp-mtest">${esc(x.testName)} · ${esc(x.testDate)}</span></header>
           <div class="pp-msubj"><span class="pp-dot"></span>${esc(x.subject)} › ${esc(x.theme)}${x.topic ? ` · ${esc(x.topic)}` : ''}</div>`;
@@ -2262,21 +2332,17 @@ DATA: ${JSON.stringify(compact)}`;
         redraw(); return;
       }
       if (e.target.closest('[data-act="refresh"]')) { renderBook(el.__book.mode, true); return; }
-      if (e.target.closest('[data-star-filter]')) { st.star = st.star ? '' : '1'; redraw(); return; }
+      const sf = e.target.closest('[data-star-filter]');
+      if (sf) { st.star = st.star === sf.dataset.starFilter ? '' : sf.dataset.starFilter; redraw(); return; }
       const card = e.target.closest('.pp-mcard[data-key]');
       const x = card && el.__book.byKey.get(card.dataset.key);
       // Reasons ("Why did I get it wrong?")
       const reasons = e.target.closest('.pp-reasons');
-      if (reasons && x) {
-        if (e.target.closest('.pp-reason-toggle')) { reasons.classList.toggle('open'); return; }
-        const btn = e.target.closest('.pp-reason');
-        if (btn) { patchItem(x, { reason: itemOf(x).reason === btn.dataset.reason ? '' : btn.dataset.reason }); refreshReasonRow(reasons, x); }
-        return;
-      }
+      if (reasons && x) { handleReasonClick(e, reasons, x); return; }
       const act = e.target.closest('[data-act]');
       if (!act || !x) return;
       const a = act.dataset.act;
-      if (a === 'star') { patchItem(x, { star: !itemOf(x).star }); redraw(); return; }
+      if (a === 'bm') { const k = act.dataset.bm; patchItem(x, { [k]: !itemOf(x)[k] }); redraw(); return; }
       if (a === 'to-mistake' || a === 'to-question') { patchItem(x, { book: a === 'to-mistake' ? 'mistake' : 'question' }); redraw(); return; }
       if (a === 'edit') {
         card.classList.add('pp-editing');
@@ -2412,14 +2478,7 @@ DATA: ${JSON.stringify(compact)}`;
         draw();
       }));
       const reasons = el.querySelector('.pp-reasons');
-      if (reasons) reasons.addEventListener('click', (e) => {
-        if (e.target.closest('.pp-reason-toggle')) { reasons.classList.toggle('open'); return; }
-        const btn = e.target.closest('.pp-reason');
-        if (!btn) return;
-        patchItem(x, { reason: itemOf(x).reason === btn.dataset.reason ? '' : btn.dataset.reason });
-        refreshReasonRow(reasons, x);
-        reasons.classList.add('open');
-      });
+      if (reasons) reasons.addEventListener('click', (e) => handleReasonClick(e, reasons, x));
     };
     draw();
   }
@@ -2574,14 +2633,15 @@ DATA: ${JSON.stringify(compact)}`;
     lost.forEach((x) => { const r = itemOf(x).reason; if (r) reasonCount[r] = (reasonCount[r] || 0) + 1; });
     const tagged = Object.values(reasonCount).reduce((n, v) => n + v, 0);
     const kinds = { knowledge: 0, technique: 0 };
-    Object.entries(reasonCount).forEach(([r, n]) => { if (REASONS[r]) kinds[REASONS[r].kind] += n; });
+    const RS = allReasons();
+    Object.entries(reasonCount).forEach(([r, n]) => { if (RS[r] && kinds[RS[r].kind] != null) kinds[RS[r].kind] += n; });
     const today = todayStr();
     const dueNow = items.filter((x) => isDue(itemOf(x), today)).length;
     const mastered = items.filter((x) => (itemOf(x).box || 0) >= 4).length;
     const revised = items.filter((x) => itemOf(x).reviews).length;
     const perWrong = round2(C - W);
     const whyCard = rows.length ? `<div class="pp-card"><b>Why you lose marks</b> <span class="pp-muted">from the reasons you tag on wrong answers in the Mistake Book (each wrong answer costs ${perWrong} marks vs getting it right)</span>
-      ${tagged ? `<div class="pp-why">${Object.entries(REASONS).filter(([r]) => reasonCount[r]).sort((x, y) => reasonCount[y[0]] - reasonCount[x[0]]).map(([r, d]) =>
+      ${tagged ? `<div class="pp-why">${Object.entries(RS).filter(([r]) => reasonCount[r]).sort((x, y) => reasonCount[y[0]] - reasonCount[x[0]]).map(([r, d]) =>
           `<div class="pp-why-row"><span>${d.icon} ${esc(d.short)}</span>${bar(pct(reasonCount[r], tagged), d.kind === 'technique' ? 'pp-fill pp-fill-tech' : 'pp-fill')}<b>${reasonCount[r]}</b><span class="pp-muted">≈ ${round2(reasonCount[r] * perWrong)} marks</span></div>`).join('')}</div>
         <div class="pp-why-verdict">${kinds.technique > kinds.knowledge
           ? `🎯 Exam technique (${kinds.technique}) costs you more than knowledge (${kinds.knowledge}). Practise slow reading of statements, mark eliminations on the QP, and trust your first answer.`
