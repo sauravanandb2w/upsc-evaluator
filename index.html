@@ -5876,7 +5876,8 @@ function renderAnalytics(filterType) {
   }
   const lastN = parseInt(lastNSel?.value || '0');
 
-  // Per-test drill-down mode
+  // Per-test drill-down mode (🔍 dropdown). singleTestId was never defined, which threw and left this pane blank.
+  const singleTestId = document.getElementById('pa-single-test')?.value || '';
   if (singleTestId) {
     const singleTest = tests.find(t => t.id === singleTestId);
     if (singleTest) { renderSingleTestAnalytics(el, singleTest, filterType); return; }
@@ -8147,8 +8148,8 @@ window.PrelimsAPI = {
 
 })(); // end PRELIMS MODULE
 </script>
-<link rel="stylesheet" href="prelims-pipeline.css?v=20270102b" />
-<link rel="stylesheet" href="ui-refresh.css?v=20270102b" />
-<script src="prelims-pipeline.js?v=20270102b"></script>
+<link rel="stylesheet" href="prelims-pipeline.css?v=20270102c" />
+<link rel="stylesheet" href="ui-refresh.css?v=20270102c" />
+<script src="prelims-pipeline.js?v=20270102c"></script>
 </body>
 </html>
