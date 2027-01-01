@@ -2739,6 +2739,7 @@ async function callLLM(provider, model, prompt, apiKey, images, useJsonFormat = 
       const wait = parseInt(retryAfter) || 60;
       const err = new Error(`RATE_LIMIT:${model}:${wait}`);
       err.isRateLimit = true; err.retryAfter = wait; err.limitedModel = model;
+      err.detail = msg; // provider's text, e.g. whether a per-minute or per-day quota was hit
       throw err;
     }
     // 400 with response_format → retry without it (some models don't support it)

@@ -662,17 +662,32 @@
   }
   const isModelGone = (e) => /API error 404|no longer available|not found|decommission|deprecated|is unavailable on|not supported for|does not exist/i.test((e && e.message) || '');
 
+  /** Possible helper models for this provider, best first, skipping ones your key can't use or has used up. */
+  function helperCandidates(setup, exclude = []) {
+    const options = allModelOptions(setup.provider).map((o) => o.id).filter((id) => !id.startsWith('__'));
+    const available = new Set(options);
+    const ok = (id) => id !== setup.model && !exclude.includes(id) && available.has(id) && !goneModels.has(id) && !quotaOut(id);
+    const preferred = (EXTRA_MODELS[setup.provider] || []).filter(ok);
+    const others = options.filter((id) => ok(id) && !preferred.includes(id) && /flash|mini|fast|lite|20b|8b/i.test(id));
+    return [...preferred, ...others];
+  }
   function laneModels(setup) {
-    const models = [setup.model];
-    if (spreadOn() && EXTRA_MODELS[setup.provider]) {
-      const options = allModelOptions(setup.provider).map((o) => o.id).filter((id) => !id.startsWith('__'));
-      const available = new Set(options);
-      const ok = (id) => id !== setup.model && available.has(id) && !goneModels.has(id);
-      // Preferred helpers first, then any other "flash"-type model on the list.
-      const extra = EXTRA_MODELS[setup.provider].find(ok) || options.find((id) => ok(id) && /flash|mini|fast|20b|8b/i.test(id));
+    const models = quotaOut(setup.model) ? [] : [setup.model];
+    if ((spreadOn() || !models.length) && EXTRA_MODELS[setup.provider]) {
+      const extra = helperCandidates(setup)[0];
       if (extra) models.push(extra);
     }
-    return models;
+    return models.length ? models : [setup.model];
+  }
+
+  /** Daily free quota used up (Gemini says "per day"): skip that model until tomorrow, remembered in this browser. */
+  const QUOTA_KEY = 'upsc_quota_out';
+  const isDailyQuota = (e) => e && e.isRateLimit && /per.?day|PerDay|daily/i.test(e.detail || e.message || '');
+  function quotaOut(id) {
+    try { return (JSON.parse(localStorage.getItem(QUOTA_KEY) || '{}')[id] || '') === todayStr(); } catch { return false; }
+  }
+  function markQuotaOut(id) {
+    try { const m = JSON.parse(localStorage.getItem(QUOTA_KEY) || '{}'); m[id] = todayStr(); localStorage.setItem(QUOTA_KEY, JSON.stringify(m)); } catch { /* storage blocked */ }
   }
 
   /** work(item, index, callSetup) runs one part; throws on failure. Returns the parts that finally failed. */
@@ -717,14 +732,20 @@
           lane.limit = Math.min(max, lane.limit + 0.5);
           lane.strikes = 0;
         } catch (e) {
-          if (isModelGone(e)) {
-            // This model can't be used with your key (e.g. "no longer available to new users"): stop using it and
-            // give the part to the other model, without counting it as a try.
+          if (isModelGone(e) || isDailyQuota(e)) {
+            // The model can't be used (retired for your key, or today's free quota is used up): stop using it,
+            // bring in the next helper model if there is one, and give the part back without counting a try.
             if (!lane.off) {
               lane.off = true;
-              markGone(lane.model);
+              if (isDailyQuota(e)) markQuotaOut(lane.model); else markGone(lane.model);
+              const next = helperCandidates(setup, lanes.map((l) => l.model))[0];
+              if (next) lanes.push({ model: next, inFlight: 0, limit: start, cooldown: 0, strikes: 0, off: false });
               const left = lanes.filter((l) => !l.off).map((l) => l.model);
-              liveLog(`🚫 ${lane.model} isn't available for your API key (${(e.message.match(/"message":\s*"([^"]{0,90})/) || [, e.message.slice(0, 90)])[1]}). ${left.length ? `Continuing with ${left.join(' + ')}.` : 'No other model left.'}`, 'error');
+              const why = isDailyQuota(e)
+                ? "used up today's free quota (resets at midnight Pacific time, about 1:30 pm IST)"
+                : `isn't available for your API key (${(e.message.match(/"message":\s*"([^"]{0,90})/) || [, e.message.slice(0, 90)])[1]})`;
+              liveLog(`🚫 ${lane.model} ${why}. ${left.length ? `Continuing with ${left.join(' + ')}.` : 'No other model left: switch provider at the top right (e.g. OpenRouter) and run again.'}`, 'error');
+              if (typeof liveModel === 'function') liveModel({ ...setup, model: left[0] || setup.model });
             }
             queue.unshift(job);
             return;
@@ -742,7 +763,7 @@
               lane.off = true;
               liveLog(`🚫 ${lane.model} keeps hitting its limit (quota may be used up), leaving the rest to ${lanes.filter((l) => !l.off).map((l) => l.model).join(' + ')}`, 'warn');
             }
-            const others = lanes.filter((l) => l !== lane).map((l) => l.model);
+            const others = lanes.filter((l) => l !== lane && !l.off).map((l) => l.model);
             liveLog(`⏸️ ${lane.model} ${why}: pausing it ${wait}s${others.length ? `, ${others.join(' + ')} keeps going` : ''} (${opts.name || 'part'} ${job.i + 1} goes back in the queue)`, 'warn');
             queue.unshift(job);
           } else {
