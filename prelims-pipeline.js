@@ -476,9 +476,17 @@
   const ANALYSE_DEFAULT = { gemini: 'gemini-3.5-flash', groq: 'openai/gpt-oss-120b', openrouter: 'google/gemini-2.5-flash' };
   const ANALYSE_MODEL_KEY = (provider) => 'upsc_analyse_model_' + provider;
   const currentProvider = () => ($id('p-provider-sel') && $id('p-provider-sel').value) || getActiveProvider();
+  /**
+   * Models for Analyse: the app's built-in list plus the live list fetched from the provider (same source as the
+   * Mains dropdown), minus multi-model options, models that failed their availability check, and non-chat models.
+   */
   function analyseModels(provider) {
     const seen = new Set();
-    return ((PROVIDERS[provider] || {}).models || []).filter((m) => !m.id.startsWith('__') && !seen.has(m.id) && seen.add(m.id));
+    const builtIn = (PROVIDERS[provider] || {}).models || [];
+    let liveList = [];
+    try { liveList = (typeof getCachedModels === 'function' && getCachedModels(provider)) || []; } catch { /* no cache */ }
+    return [...builtIn, ...liveList].filter((m) => m && m.id && !m.id.startsWith('__') && !seen.has(m.id) && seen.add(m.id))
+      .map((m) => ({ id: m.id, name: m.name || m.id }));
   }
   function analyseModelFor(provider) {
     const list = analyseModels(provider);
@@ -487,12 +495,31 @@
     const ok = (id) => list.some((m) => m.id === id);
     return ok(saved) ? saved : ok(ANALYSE_DEFAULT[provider]) ? ANALYSE_DEFAULT[provider] : (list[0] || {}).id;
   }
+  /** Full model list: the same options as the Mains model dropdown (nothing trimmed), else the built-in + live list. */
+  function allModelOptions(provider) {
+    const mainProv = $id('provider');
+    const mainModel = $id('model');
+    if (mainProv && mainModel && mainProv.value === provider && mainModel.options.length) {
+      return [...mainModel.options].filter((o) => o.value).map((o) => ({ id: o.value, name: o.textContent.trim() }));
+    }
+    return analyseModels(provider);
+  }
+  function analysePick(provider, options) {
+    let saved = '';
+    try { saved = localStorage.getItem(ANALYSE_MODEL_KEY(provider)) || ''; } catch { /* storage blocked */ }
+    const has = (id) => options.some((o) => o.id === id);
+    return has(saved) ? saved : has(ANALYSE_DEFAULT[provider]) ? ANALYSE_DEFAULT[provider] : analyseModelFor(provider);
+  }
+
   /** Fills both model pickers (Prelims bar at the top right + Analyse step 3) with the same choice. */
   function fillAnalyseModel() {
     const provider = currentProvider();
-    const pick = analyseModelFor(provider);
-    const html = analyseModels(provider).map((m) =>
-      `<option value="${esc(m.id)}" ${m.id === pick ? 'selected' : ''}>${esc(m.name.replace(/\s*\(vision\)/i, ''))}${m.id === ANALYSE_DEFAULT[provider] ? ' · recommended' : ''}</option>`).join('');
+    const options = allModelOptions(provider);
+    const rec = ANALYSE_DEFAULT[provider];
+    if (rec && !options.some((o) => o.id === rec)) options.unshift({ id: rec, name: rec });
+    const pick = analysePick(provider, options);
+    const html = options.map((m) =>
+      `<option value="${esc(m.id)}" ${m.id === pick ? 'selected' : ''}>${esc(m.name)}${m.id === rec ? ' · recommended' : ''}</option>`).join('');
     ['pp-model', 'pp-top-model'].forEach((id) => { const sel = $id(id); if (sel) { sel.innerHTML = html; sel.value = pick; } });
     const label = $id('pp-model-provider');
     if (label) label.textContent = (PROVIDERS[provider] || {}).name || provider;
@@ -507,7 +534,9 @@
     const provider = currentProvider();
     const cfg = PROVIDERS[provider];
     if (!cfg) throw new Error('Unknown provider ' + provider);
-    const model = ($id('pp-model') && $id('pp-model').value) || analyseModelFor(provider);
+    let model = ($id('pp-top-model') && $id('pp-top-model').value) || ($id('pp-model') && $id('pp-model').value) || analyseModelFor(provider);
+    // Multi-model options (All Vision Models, consensus…) are for Mains; Analyse runs one model at a time.
+    if (model.startsWith('__')) model = ANALYSE_DEFAULT[provider] || analyseModelFor(provider);
     const key = localStorage.getItem(cfg.storageKey) || '';
     if (!key) throw new Error(`Add your ${cfg.name} API key in Settings first.`);
     return { provider, model, key };
@@ -1982,6 +2011,7 @@ DATA: ${JSON.stringify(compact)}`;
     // index.html sets the Prelims provider from the Mains one a moment after load, without a change event.
     setTimeout(fillAnalyseModel, 500);
     setTimeout(fillAnalyseModel, 1500);
+    setTimeout(fillAnalyseModel, 5000); // the live model list arrives from the provider a few seconds after load
     document.querySelectorAll('.top-tab-btn[data-top="prelims"]').forEach((b) => b.addEventListener('click', () => setTimeout(fillAnalyseModel, 0)));
     // Refresh the model list when the provider changes.
     const provSel = $id('p-provider-sel');
