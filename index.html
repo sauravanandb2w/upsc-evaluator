@@ -610,6 +610,9 @@
   .tag-C  { background:#fce7f3; color:#9d174d; }
   .tag-S  { background:#f3e8ff; color:#6b21a8; }
   .tag-NV { background:#f1f5f9; color:#475569; }
+  .tag-E3 { background:#dcfce7; color:#166534; }
+  .tag-E0 { background:#fee2e2; color:#991b1b; }
+  .tag-R  { background:#f3e8ff; color:#6b21a8; }
   .score-pill { display:inline-flex; align-items:center; gap:4px; padding:3px 10px; border-radius:12px; font-size:12px; font-weight:600; }
   .score-pill.good { background:#dcfce7; color:#166534; }
   .score-pill.bad  { background:#fee2e2; color:#991b1b; }
@@ -1242,6 +1245,9 @@
       <button class="prelims-sub-btn" data-pane="suggestions">💡 Suggestions</button>
       <button class="prelims-sub-btn" data-pane="workitems">✅ Work Items</button>
       <button class="prelims-sub-btn" data-pane="resources">📚 Resources</button>
+      <!-- Built by prelims-pipeline.js; data lives in the private GitHub vault repo. -->
+      <button class="prelims-sub-btn pp-nav" data-pane="analyse">🧪 Analyse Test</button>
+      <button class="prelims-sub-btn pp-nav" data-pane="mistakes">📕 Mistake Book</button>
       <div style="margin-left:auto;display:flex;align-items:center;gap:6px;padding:4px 0;">
         <select id="p-provider-sel" class="p-select" style="font-size:11px;" title="LLM Provider">
           <option value="groq">Groq</option>
@@ -1297,15 +1303,13 @@
           </div>
           <!-- Tag legend -->
           <div style="margin-top:8px;display:flex;gap:4px;flex-wrap:wrap;font-size:10px;">
-            <span class="tag-chip tag-K">K=Known</span>
-            <span class="tag-chip tag-E1">E1=Elim1</span>
-            <span class="tag-chip tag-E2">E2=Elim2</span>
-            <span class="tag-chip tag-T">T=Trick</span>
-            <span class="tag-chip tag-G1">G1=FamiliarGuess</span>
-            <span class="tag-chip tag-G0">G0=BlindGuess</span>
-            <span class="tag-chip tag-C">C=Confused</span>
-            <span class="tag-chip tag-S">S=Skipped</span>
-            <span class="tag-chip tag-NV">NV=NotVisited</span>
+            <span class="tag-chip tag-E3">E3=Sure</span>
+            <span class="tag-chip tag-E2">E2=50:50</span>
+            <span class="tag-chip tag-E1">E1=1 of 3</span>
+            <span class="tag-chip tag-E0">E0=Pure guess</span>
+            <span class="tag-chip tag-T">+T=Trick</span>
+            <span class="tag-chip tag-R">+R=Revised</span>
+            <span style="color:var(--text-muted);">Left = no tag</span>
           </div>
         </div>
         <div id="p-omr-grid"></div>
@@ -1476,6 +1480,10 @@
       <div style="font-size:12px;color:var(--text-muted);margin-bottom:12px;">PDF links attached to each test. Add/update them via the Answer Key pane.</div>
       <div id="papers-list"></div>
     </div>
+
+    <!-- ANALYSE TEST + MISTAKE BOOK (rendered by prelims-pipeline.js) -->
+    <div class="prelims-pane" id="pane-analyse"></div>
+    <div class="prelims-pane" id="pane-mistakes"></div>
 
     <!-- SUGGESTIONS -->
     <div class="prelims-pane" id="pane-suggestions">
@@ -1808,7 +1816,7 @@
     <div class="card">
       <label>☁️ GitHub Gist Backup <span style="font-weight:500;color:var(--text-muted)">(optional)</span></label>
       <div class="key-row">
-        <input type="password" id="githubToken" placeholder="ghp_... (needs gist scope)" autocomplete="off" />
+        <input type="password" id="githubToken" placeholder="ghp_... (gist + repo scope for the prelims vault)" autocomplete="off" />
         <button id="saveGithubToken" type="button">Save Token</button>
       </div>
       <div class="hint"><a href="https://github.com/settings/tokens/new?scopes=gist,public_repo" target="_blank">Create a token</a> with <strong>gist</strong> + <strong>public_repo</strong> scopes. Stored locally only.</div>
@@ -4578,16 +4586,28 @@ const CSAT_QUALIFYING_PCT = 33;
 
 // --- Tags ---
 const TAGS_DEFAULT = [
-  { id:'K',  label:'K',  title:'Known',          desc:'Directly knew the answer from memory.',            color:'#4caf50' },
-  { id:'E1', label:'E1', title:'Eliminate 1',     desc:'Eliminated 1 option and picked correctly.',        color:'#8bc34a' },
-  { id:'E2', label:'E2', title:'Eliminate 2',     desc:'Eliminated 2 options, 50-50 guess.',               color:'#cddc39' },
-  { id:'T',  label:'T',  title:'Trick Applied',   desc:'Used a specific trick (reference T1-T15).',        color:'#ff9800' },
-  { id:'G1', label:'G1', title:'Familiar Guess',  desc:'Unfamiliar but made an educated guess.',           color:'#9c27b0' },
-  { id:'G0', label:'G0', title:'Blind Guess',     desc:'Completely random guess.',                         color:'#f44336' },
-  { id:'C',  label:'C',  title:'Concept',         desc:'Had the concept — used it to arrive at answer.',   color:'#607d8b' },
-  { id:'S',  label:'S',  title:'Skipped',         desc:'Intentionally skipped/unattempted.',               color:'#9e9e9e' },
-  { id:'NV', label:'NV', title:'Not Visited',     desc:'Did not reach this question in time.',             color:'#bdbdbd' },
+  // Confidence = options eliminated before answering. Write the mark next to the question on the QP.
+  // A question you left gets no tag (and no bubble).
+  { id:'E3', label:'E3', title:'Sure',            desc:'Knew it, or eliminated all 3 wrong options.',       color:'#4caf50' },
+  { id:'E2', label:'E2', title:'50:50',           desc:'Eliminated 2 options; picked between the last two.', color:'#cddc39' },
+  { id:'E1', label:'E1', title:'1 of 3',          desc:'Eliminated 1 option; picked from the remaining 3.',  color:'#ff9800' },
+  { id:'E0', label:'E0', title:'Pure guess',      desc:'Could not eliminate any option.',                    color:'#f44336' },
+  // Add-ons: combine with any E tag, e.g. E2 + T.
+  { id:'T',  label:'T',  title:'Trick applied',   desc:'Used a trick (reference T1-T15). Add to an E tag.',  color:'#2196f3' },
+  { id:'R',  label:'R',  title:'Revised answer',  desc:'Changed your answer. Add to an E tag.',              color:'#9c27b0' },
 ];
+/** Old tag ids → new. C is left as-is: it was labelled both "Concept" and "Confused", so its meaning is unknown. */
+const LEGACY_TAG_MAP = { K:'E3', G1:'E0', G0:'E0', S:null, NV:null };
+const SURE_TAGS   = ['E3'];
+const UNSURE_TAGS = ['E2', 'E1', 'E0'];
+function migrateTagIds(ids) {
+  const out = [];
+  ids.forEach(id => {
+    const m = Object.prototype.hasOwnProperty.call(LEGACY_TAG_MAP, id) ? LEGACY_TAG_MAP[id] : id;
+    if (m && !out.includes(m)) out.push(m);
+  });
+  return out;
+}
 const P_TAGS_CUSTOM_KEY = 'upsc_prelims_tags_custom';
 // Load saved customizations (title/desc overrides per id)
 function loadTagCustom() { try { return JSON.parse(localStorage.getItem(P_TAGS_CUSTOM_KEY)) || {}; } catch { return {}; } }
@@ -4604,10 +4624,10 @@ const TAGS = TAGS_DEFAULT.map(t => ({ ...t }));
 // Old format: tags[i] = 'K'  (string) — normalized on read
 function normTagEntry(v) {
   if (!v) return { exam:[], analysis:[], trickRef:'' };
-  if (typeof v === 'string') return { exam:[v], analysis:[], trickRef:'' };
+  if (typeof v === 'string') return { exam: migrateTagIds([v]), analysis:[], trickRef:'' };
   return {
-    exam: Array.isArray(v.exam) ? v.exam : [],
-    analysis: Array.isArray(v.analysis) ? v.analysis : [],
+    exam: Array.isArray(v.exam) ? migrateTagIds(v.exam) : [],
+    analysis: Array.isArray(v.analysis) ? migrateTagIds(v.analysis) : [],
     trickRef: v.trickRef || '',
   };
 }
@@ -4617,7 +4637,12 @@ function getAllTags(tags, i)       { const e = normTagEntry(tags?.[i]); return [
 function getTrickRef(tags, i)     { return normTagEntry(tags?.[i]).trickRef; }
 function setExamTag(tags, i, id, on) {
   const entry = normTagEntry(tags[i]);
-  if (on) { if (!entry.exam.includes(id)) entry.exam.push(id); }
+  const levels = [...SURE_TAGS, ...UNSURE_TAGS];
+  if (on) {
+    // One confidence level per question: picking E2 clears E3/E1/E0.
+    if (levels.includes(id)) entry.exam = entry.exam.filter(x => !levels.includes(x));
+    if (!entry.exam.includes(id)) entry.exam.push(id);
+  }
   else     { entry.exam = entry.exam.filter(x => x !== id); if (id === 'T') entry.trickRef = ''; }
   tags[i] = entry;
 }
@@ -4964,7 +4989,9 @@ function makeOMRRow(i, type, data, opts) {
     t.addEventListener('click', () => {
       const active = getExamTags(data.tags, i).includes(tag.id);
       setExamTag(data.tags, i, tag.id, !active);
-      t.classList.toggle('active-tag', !active);
+      // E tags are exclusive (one confidence level), so refresh every button in the row.
+      const now = getExamTags(data.tags, i);
+      tagSel.querySelectorAll('.omr-tag-btn').forEach(b => b.classList.toggle('active-tag', now.includes(b.dataset.tag)));
       refreshTrickPicker();
       const n = type === 'CSAT' ? 80 : 100;
       updateOMRProgress(row.closest('.omr-sheet') || row.parentNode, n, data);
@@ -8012,7 +8039,15 @@ if (document.readyState !== 'loading') {
   setTimeout(prelimsInit, 200);
 }
 
+// Shared with prelims-pipeline.js (Analyse Test + Mistake Book), which loads after this script.
+window.PrelimsAPI = {
+  pGetTests, pSaveTests, pGetDeleted, scoreTest, getExamTags, getTrickRef,
+  TAXONOMY, TAGS, SURE_TAGS, UNSURE_TAGS, SCORE_CORRECT, SCORE_WRONG,
+};
+
 })(); // end PRELIMS MODULE
 </script>
+<link rel="stylesheet" href="prelims-pipeline.css" />
+<script src="prelims-pipeline.js"></script>
 </body>
 </html>

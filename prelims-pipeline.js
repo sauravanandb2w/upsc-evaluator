@@ -1,0 +1,839 @@
+/*
+ * Prelims test pipeline + Mistake Book.
+ *
+ * Flow per test: OMR entry (your answers + E3/E2/E1/E0/T/R tags, in index.html)
+ *   → upload question paper + answer-key-cum-solution PDFs here
+ *   → pdf.js text → LLM extracts answer key, explanations, subject/topic (and question text for mistakes)
+ *   → scored against your OMR → per-test analysis + Mistake Book entry
+ *   → everything committed to a private GitHub repo (the "vault"), the single source of truth:
+ *       tests/<testId>/qp.pdf, tests/<testId>/solution.pdf, tests/<testId>/analysis.json, index.json
+ *
+ * Uses globals from index.html: callLLM, PROVIDERS, getActiveProvider, GH_TOKEN_KEY, escapeHtml,
+ * pdfjsLib, and window.PrelimsAPI (exported from the prelims module).
+ */
+(function () {
+  'use strict';
+
+  const VAULT_KEY = 'upsc_vault_repo';
+  const DEFAULT_VAULT = 'sauravanandb2w/prelims-vault';
+  const BUCKETS = {
+    wrong:         { label: 'Wrong',         icon: '❌', hint: 'Answered wrong' },
+    overconfident: { label: 'Overconfident', icon: '⚠️', hint: 'Wrong, though you marked it E3 (sure)' },
+    lucky:         { label: 'Lucky',         icon: '🍀', hint: 'Correct, but marked E2/E1/E0 (unsure)' },
+    unmarked:      { label: 'Unmarked',      icon: '❔', hint: 'Correct, but you forgot to tag it, so it may have been a guess' },
+    left:          { label: 'Left',          icon: '⬜', hint: 'Not attempted' },
+    solid:         { label: 'Sure & correct', icon: '✅', hint: 'Correct and marked E3' },
+  };
+  const MISTAKE_BUCKETS = ['wrong', 'overconfident', 'lucky', 'unmarked', 'left'];
+  /** Mistake Book filter chips; "solid" (E3 + correct) is shown only when its chip is picked. */
+  const BOOK_BUCKETS = [...MISTAKE_BUCKETS, 'solid'];
+  const LEVELS = ['E3', 'E2', 'E1', 'E0', 'untagged'];
+  const LEVEL_LABEL = { E3: 'E3 · Sure', E2: 'E2 · 50:50', E1: 'E1 · 1 of 3', E0: 'E0 · Pure guess', untagged: 'Untagged' };
+
+  const api = () => window.PrelimsAPI;
+  const $id = (id) => document.getElementById(id);
+  const esc = (s) => escapeHtml(s == null ? '' : String(s));
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const round2 = (x) => Math.round(x * 100) / 100;
+  const pct = (a, b) => (b ? Math.round((a / b) * 100) : 0);
+
+  // =====================================================================
+  // Pure logic (no DOM) — also exported as window.PrelimsPipelineCore for tests
+  // =====================================================================
+
+  /** "(b)", "b", "2", "Option B" → "B"; anything else → "". */
+  function normAnswer(a) {
+    const s = String(a == null ? '' : a).trim().toUpperCase().replace(/^OPTION\s*/, '').replace(/[()[\].:\s]/g, '');
+    if (/^[ABCD]$/.test(s)) return s;
+    if (/^[1-4]$/.test(s)) return 'ABCD'[Number(s) - 1];
+    return '';
+  }
+
+  /** Splits page texts into overlapping chunks small enough for one LLM call. */
+  function chunkPages(pages, size = 7000, overlap = 1200) {
+    const chunks = [];
+    let cur = '';
+    pages.forEach((p, i) => {
+      const block = `\n[Page ${i + 1}]\n${p}`;
+      if (cur && cur.length + block.length > size) {
+        chunks.push(cur);
+        cur = cur.slice(-overlap);
+      }
+      cur += block;
+      while (cur.length > size * 1.5) {
+        chunks.push(cur.slice(0, size));
+        cur = cur.slice(size - overlap);
+      }
+    });
+    if (cur.trim()) chunks.push(cur);
+    return chunks;
+  }
+
+  /** Merges per-chunk items by question number; for each field keeps the richer value. */
+  function mergeItems(items) {
+    const by = {};
+    for (const it of items || []) {
+      const q = parseInt(it && it.q, 10);
+      if (!q) continue;
+      const cur = by[q] || { q };
+      for (const [k, v] of Object.entries(it)) {
+        if (k === 'q' || v == null || v === '') continue;
+        if (k === 'answer') { const a = normAnswer(v); if (a && !cur.answer) cur.answer = a; continue; }
+        if (typeof v === 'object') { if (!cur[k] || Object.keys(v).length > Object.keys(cur[k]).length) cur[k] = v; continue; }
+        if (!cur[k] || String(v).length > String(cur[k]).length) cur[k] = v;
+      }
+      by[q] = cur;
+    }
+    return by;
+  }
+
+  function levelOf(tags) {
+    return ['E3', 'E2', 'E1', 'E0'].find((t) => tags.includes(t)) || 'untagged';
+  }
+
+  function bucketOf(resp, key, tags, SURE, UNSURE) {
+    if (!resp) return 'left';
+    if (!key) return 'nokey';
+    const sure = tags.some((t) => SURE.includes(t));
+    const unsure = tags.some((t) => UNSURE.includes(t));
+    if (resp !== key) return sure ? 'overconfident' : 'wrong';
+    if (unsure) return 'lucky';
+    return sure ? 'solid' : 'unmarked';
+  }
+
+  function emptyCounts() {
+    return { total: 0, attempted: 0, correct: 0, wrong: 0, left: 0, lucky: 0, unmarked: 0, overconfident: 0, net: 0 };
+  }
+
+  function addTo(c, q, C, W) {
+    c.total++;
+    if (q.bucket === 'left') c.left++;
+    if (q.bucket === 'nokey' || q.bucket === 'left') return;
+    c.attempted++;
+    if (q.bucket === 'solid' || q.bucket === 'lucky' || q.bucket === 'unmarked') c.correct++;
+    else c.wrong++;
+    if (q.bucket === 'lucky') c.lucky++;
+    if (q.bucket === 'unmarked') c.unmarked++;
+    if (q.bucket === 'overconfident') c.overconfident++;
+    c.net = round2(c.correct * C + c.wrong * W);
+  }
+
+  /** Subject / confidence / add-on stats for one test. C = marks for correct, W = (negative) marks for wrong. */
+  function computeStats(questions, C, W) {
+    const overall = emptyCounts();
+    const byLevel = {};
+    LEVELS.forEach((l) => (byLevel[l] = emptyCounts()));
+    const addons = { T: emptyCounts(), R: emptyCounts() };
+    const bySubject = {};
+    const topics = {};
+    for (const q of questions) {
+      addTo(overall, q, C, W);
+      if (q.bucket === 'nokey') continue;
+      if (q.bucket !== 'left') addTo(byLevel[levelOf(q.tags)], q, C, W);
+      if (q.tags.includes('T') && q.bucket !== 'left') addTo(addons.T, q, C, W);
+      if (q.tags.includes('R') && q.bucket !== 'left') addTo(addons.R, q, C, W);
+      const subj = q.subject || 'Unclassified';
+      const theme = q.theme || q.topic || 'General';
+      bySubject[subj] = bySubject[subj] || { ...emptyCounts(), themes: {} };
+      addTo(bySubject[subj], q, C, W);
+      bySubject[subj].themes[theme] = bySubject[subj].themes[theme] || emptyCounts();
+      addTo(bySubject[subj].themes[theme], q, C, W);
+      if (MISTAKE_BUCKETS.includes(q.bucket)) {
+        const key = `${subj} › ${theme}`;
+        topics[key] = topics[key] || { label: key, wrong: 0, overconfident: 0, lucky: 0, unmarked: 0, left: 0 };
+        topics[key][q.bucket]++;
+      }
+    }
+    const weakTopics = Object.values(topics)
+      .sort((a, b) => (b.wrong + b.overconfident) - (a.wrong + a.overconfident) || b.lucky - a.lucky || b.left - a.left)
+      .slice(0, 8);
+    // Accuracy at which a guess breaks even under negative marking (25% for +2 / −2/3).
+    const breakEven = round2(-W / (C - W));
+    return { overall, byLevel, addons, bySubject, weakTopics, breakEven };
+  }
+
+  window.PrelimsPipelineCore = { normAnswer, chunkPages, mergeItems, levelOf, bucketOf, computeStats };
+
+  // =====================================================================
+  // GitHub vault (private repo, contents API)
+  // =====================================================================
+  const vaultRepo = () => (localStorage.getItem(VAULT_KEY) || DEFAULT_VAULT).trim();
+  const ghToken = () => localStorage.getItem(GH_TOKEN_KEY) || '';
+  const encPath = (p) => p.split('/').map(encodeURIComponent).join('/');
+
+  async function ghError(res) {
+    let msg = '';
+    try { msg = (await res.json()).message || ''; } catch { /* non-JSON body */ }
+    if (res.status === 401) return new Error('GitHub rejected the token (401). Update it in Settings.');
+    if (res.status === 404) return new Error(`GitHub 404: repo "${vaultRepo()}" not found, or your token can't access it. The token needs the "repo" scope (or Contents read/write on this repo).`);
+    return new Error(`GitHub ${res.status}: ${msg}`);
+  }
+
+  async function gh(path, opts = {}) {
+    const token = ghToken();
+    if (!token) throw new Error('Add your GitHub token in Settings (it needs access to ' + vaultRepo() + ').');
+    return fetch(`https://api.github.com/repos/${vaultRepo()}/contents/${encPath(path)}`, {
+      ...opts,
+      headers: { Authorization: 'Bearer ' + token, Accept: 'application/vnd.github+json', ...(opts.headers || {}) },
+    });
+  }
+
+  function bufToB64(buf) {
+    const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+    let s = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    return btoa(s);
+  }
+  const textToB64 = (t) => bufToB64(new TextEncoder().encode(t));
+
+  async function vaultPut(path, base64, message) {
+    const head = await gh(path);
+    let sha;
+    if (head.ok) sha = (await head.json()).sha;
+    else if (head.status !== 404) throw await ghError(head);
+    const res = await gh(path, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message, content: base64, ...(sha ? { sha } : {}) }),
+    });
+    if (!res.ok) throw await ghError(res);
+  }
+
+  async function vaultGetRaw(path) {
+    const res = await gh(path, { headers: { Accept: 'application/vnd.github.raw+json' } });
+    if (res.status === 404) return null;
+    if (!res.ok) throw await ghError(res);
+    return res;
+  }
+  async function vaultGetJson(path) {
+    const res = await vaultGetRaw(path);
+    return res ? res.json() : null;
+  }
+  async function vaultGetBlob(path) {
+    const res = await vaultGetRaw(path);
+    return res ? res.blob() : null;
+  }
+
+  async function checkVault() {
+    const token = ghToken();
+    if (!token) return { ok: false, msg: 'No GitHub token. Add one in Settings.' };
+    const res = await fetch(`https://api.github.com/repos/${vaultRepo()}`, { headers: { Authorization: 'Bearer ' + token } });
+    if (!res.ok) return { ok: false, msg: (await ghError(res)).message };
+    const repo = await res.json();
+    if (repo.permissions && !repo.permissions.push) return { ok: false, msg: 'Token can read but not write this repo.' };
+    return { ok: true, msg: `Connected to ${repo.full_name}${repo.private ? ' (private)' : ' (⚠️ PUBLIC: PDFs and results are visible to anyone)'}` };
+  }
+
+  /** Opens a vault PDF in a new tab (window opened synchronously so popup blockers allow it). */
+  async function openVaultPdf(path) {
+    const w = window.open('', '_blank');
+    try {
+      const blob = await vaultGetBlob(path);
+      if (!blob) { if (w) w.close(); alert('Not found in the vault: ' + path); return; }
+      const url = URL.createObjectURL(new Blob([blob], { type: 'application/pdf' }));
+      if (w) w.location = url; else window.location.href = url;
+    } catch (e) { if (w) w.close(); alert(e.message); }
+  }
+
+  // =====================================================================
+  // PDF + LLM extraction
+  // =====================================================================
+  async function pdfPages(file) {
+    if (!window.pdfjsLib) throw new Error('pdf.js not loaded');
+    const pdf = await pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise;
+    const pages = [];
+    for (let i = 1; i <= pdf.numPages; i++) {
+      const tc = await (await pdf.getPage(i)).getTextContent();
+      let out = '';
+      let lastY = null;
+      for (const it of tc.items) {
+        if (!('str' in it)) continue;
+        const y = it.transform[5];
+        if (lastY !== null && Math.abs(y - lastY) > 2) out += '\n';
+        else if (out && !out.endsWith(' ')) out += ' ';
+        out += it.str;
+        lastY = y;
+      }
+      pages.push(out);
+    }
+    const chars = pages.join('').replace(/\s/g, '').length;
+    if (chars < pages.length * 150) {
+      throw new Error(`"${file.name}" has almost no text: it looks like a scanned PDF. Use a text PDF (you can select text in it).`);
+    }
+    return pages;
+  }
+
+  function llmSetup() {
+    const provider = ($id('p-provider-sel') && $id('p-provider-sel').value) || getActiveProvider();
+    const cfg = PROVIDERS[provider];
+    if (!cfg) throw new Error('Unknown provider ' + provider);
+    let model = ($id('p-model-sel') && $id('p-model-sel').value) || '';
+    if (!model || model.startsWith('__')) model = (cfg.models.find((m) => !m.id.startsWith('__')) || {}).id;
+    const key = localStorage.getItem(cfg.storageKey) || '';
+    if (!key) throw new Error(`Add your ${cfg.name} API key in Settings first.`);
+    return { provider, model, key };
+  }
+
+  async function llmJson(prompt, setup, onWait) {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await callLLM(setup.provider, setup.model, prompt, setup.key, null, true);
+      } catch (e) {
+        if (e.isRateLimit && attempt < 4) {
+          const wait = Math.min(e.retryAfter || 30, 65);
+          if (onWait) onWait(wait);
+          await sleep(wait * 1000);
+          continue;
+        }
+        throw e;
+      }
+    }
+  }
+
+  /** One chunk → items[]. If the model returns broken JSON (often truncation), retries once as two halves. */
+  async function extractChunk(buildPrompt, text, setup, onWait, depth = 0) {
+    try {
+      const r = await llmJson(buildPrompt(text), setup, onWait);
+      return Array.isArray(r && r.items) ? r.items : [];
+    } catch (e) {
+      if (!e.isRateLimit && depth < 1 && /Invalid JSON|Empty response/.test(e.message) && text.length > 2500) {
+        const mid = Math.floor(text.length / 2);
+        const a = await extractChunk(buildPrompt, text.slice(0, mid + 600), setup, onWait, depth + 1);
+        const b = await extractChunk(buildPrompt, text.slice(mid - 600), setup, onWait, depth + 1);
+        return a.concat(b);
+      }
+      throw e;
+    }
+  }
+
+  function solutionPrompt(type, text) {
+    const tax = api().TAXONOMY[type] || api().TAXONOMY.GS;
+    return `You are reading part of a UPSC Prelims ${type} answer key / solution booklet.
+Extract EVERY question whose correct answer appears in this text.
+Return JSON: {"items":[{"q":<question number>,"answer":"A|B|C|D","stem":"<first 200 characters of the question, if the question text is present, else empty>","explanation":"<the solution's explanation condensed to at most 350 characters; keep the key facts>","subject":"<one of: ${Object.keys(tax).join(', ')}>","theme":"<one theme of that subject from this map: ${JSON.stringify(tax)}>","topic":"<specific topic in 2-6 words>"}]}
+Rules: "answer" is the option LETTER (convert (a)/1 to A, etc.). If a question's answer is not stated, leave it out. Never invent answers.
+TEXT:
+"""
+${text}
+"""`;
+  }
+
+  function questionPrompt(wanted, text) {
+    return `You are reading part of a UPSC Prelims question paper.
+Extract ONLY these question numbers, if they appear in this text: ${JSON.stringify(wanted)}.
+Return JSON: {"items":[{"q":<question number>,"question":"<full question text, including numbered statements, one per line>","options":{"A":"...","B":"...","C":"...","D":"..."}}]}
+Copy the text faithfully. If none of the wanted questions appear, return {"items":[]}.
+TEXT:
+"""
+${text}
+"""`;
+  }
+
+  function summaryPrompt(a) {
+    const s = a.stats;
+    const compact = {
+      paper: a.type, score: a.score, counts: s.overall, confidence: s.byLevel, trick: s.addons.T, revised: s.addons.R,
+      subjects: Object.fromEntries(Object.entries(s.bySubject).map(([k, v]) => [k, { ...v, themes: undefined }])),
+      weakTopics: s.weakTopics, breakEvenAccuracy: s.breakEven,
+    };
+    return `You are a UPSC Prelims mentor. Review this mock test analysis.
+Tags: E3 = sure, E2 = 50:50, E1 = picked from 3, E0 = pure guess, T = trick used, R = revised answer. "lucky" = correct but unsure; "overconfident" = wrong though marked sure.
+Return JSON: {"headline":"<one sentence>","insights":["<4 short, specific insights that quote the numbers>"],"actions":["<3 concrete next steps for the next test>"]}
+DATA: ${JSON.stringify(compact)}`;
+  }
+
+  // =====================================================================
+  // Pipeline run
+  // =====================================================================
+  let steps = [];
+  function progress(id, text, state) {
+    const s = steps.find((x) => x.id === id);
+    if (s) Object.assign(s, { text, state });
+    else steps.push({ id, text, state });
+    const el = $id('pp-progress');
+    if (!el) return;
+    el.innerHTML = steps.map((x) =>
+      `<div class="pp-step pp-${x.state}"><span>${x.state === 'done' ? '✅' : x.state === 'error' ? '⛔' : x.state === 'warn' ? '⚠️' : '⏳'}</span> ${esc(x.text)}</div>`
+    ).join('');
+  }
+
+  async function fileOrVault(inputId, path, label) {
+    const f = $id(inputId).files[0];
+    if (f) return { file: f, fromVault: false };
+    const blob = await vaultGetBlob(path);
+    if (!blob) throw new Error(`Upload the ${label} PDF (none is saved in the vault for this test yet).`);
+    return { file: new File([blob], path.split('/').pop(), { type: 'application/pdf' }), fromVault: true };
+  }
+
+  async function runPipeline() {
+    const P = api();
+    const testId = $id('pp-test').value;
+    const test = P.pGetTests().find((t) => t.id === testId);
+    if (!test) { alert('Pick a test first.'); return; }
+    const btn = $id('pp-run');
+    btn.disabled = true;
+    steps = [];
+    $id('pp-report').innerHTML = '';
+    const base = `tests/${test.id}`;
+    const onWait = (s) => progress('wait', `Rate limited by the AI provider: waiting ${s}s, then continuing…`, 'warn');
+    try {
+      const setup = llmSetup();
+      const n = test.type === 'CSAT' ? 80 : 100;
+
+      progress('pdf', 'Reading PDFs…', 'run');
+      const qp = await fileOrVault('pp-qp', `${base}/qp.pdf`, 'question paper');
+      const sol = await fileOrVault('pp-sol', `${base}/solution.pdf`, 'answer key / solution');
+      const [qpPages, solPages] = await Promise.all([pdfPages(qp.file), pdfPages(sol.file)]);
+      progress('pdf', `Read ${qpPages.length} QP pages and ${solPages.length} solution pages.`, 'done');
+
+      // 1) Answer key, explanations, subject/topic for every question
+      const solChunks = chunkPages(solPages);
+      let solItems = [];
+      for (let i = 0; i < solChunks.length; i++) {
+        progress('key', `Extracting answer key and topics… part ${i + 1}/${solChunks.length}`, 'run');
+        solItems = solItems.concat(await extractChunk((t) => solutionPrompt(test.type, t), solChunks[i], setup, onWait));
+      }
+      const sol_ = mergeItems(solItems);
+
+      // Manual keys (Answer Key pane) win; extracted keys fill the gaps.
+      const keys = {};
+      const mismatches = [];
+      const missingKeys = [];
+      for (let i = 0; i < n; i++) {
+        const manual = normAnswer(test.keys && test.keys[i]);
+        const extracted = sol_[i + 1] && sol_[i + 1].answer;
+        if (manual && extracted && manual !== extracted) mismatches.push(i + 1);
+        const k = manual || extracted || '';
+        if (k) keys[i] = k; else missingKeys.push(i + 1);
+      }
+      progress('key', `Answer key: ${n - missingKeys.length}/${n} found${mismatches.length ? `, ${mismatches.length} differ from your manual key (kept yours)` : ''}.`,
+        missingKeys.length > n * 0.1 ? 'warn' : 'done');
+      if (missingKeys.length === n) throw new Error('No answers found in the solution PDF. Is it the right file?');
+
+      // 2) Classify every question against your OMR
+      const questions = [];
+      for (let i = 0; i < n; i++) {
+        const tags = P.getExamTags(test.tags, i);
+        const resp = normAnswer(test.responses && test.responses[i]);
+        const s = sol_[i + 1] || {};
+        const tax = P.TAXONOMY[test.type] || P.TAXONOMY.GS;
+        const subject = tax[s.subject] ? s.subject : '';
+        const theme = subject && tax[subject].includes(s.theme) ? s.theme : '';
+        questions.push({
+          q: i + 1, response: resp, key: keys[i] || '', tags, trickRef: P.getTrickRef(test.tags, i) || '',
+          bucket: bucketOf(resp, keys[i] || '', tags, P.SURE_TAGS, P.UNSURE_TAGS),
+          subject, theme, topic: s.topic || '', explanation: s.explanation || '', question: s.stem || '', options: null,
+        });
+      }
+
+      // 3) Full question text + options, only for Mistake Book questions
+      // Every question with a key, so E3 (sure & correct) questions can be reviewed in the Mistake Book too.
+      const wanted = questions.filter((q) => BOOK_BUCKETS.includes(q.bucket)).map((q) => q.q);
+      if (wanted.length) {
+        const qpChunks = chunkPages(qpPages);
+        let qItems = [];
+        for (let i = 0; i < qpChunks.length; i++) {
+          const found = new Set(qItems.map((x) => parseInt(x.q, 10)));
+          const still = wanted.filter((q) => !found.has(q));
+          if (!still.length) break;
+          progress('qtext', `Reading question text for ${wanted.length} mistakes… part ${i + 1}/${qpChunks.length}`, 'run');
+          qItems = qItems.concat((await extractChunk((t) => questionPrompt(still, t), qpChunks[i], setup, onWait))
+            .filter((x) => still.includes(parseInt(x.q, 10))));
+        }
+        const qMap = mergeItems(qItems);
+        questions.forEach((q) => {
+          const m = qMap[q.q];
+          if (m && m.question) { q.question = m.question; q.options = m.options || null; }
+        });
+        const noText = wanted.filter((q) => !(qMap[q] && qMap[q].question));
+        progress('qtext', `Question text found for ${wanted.length - noText.length}/${wanted.length} mistakes.`, noText.length ? 'warn' : 'done');
+      }
+
+      // 4) Analysis
+      progress('stats', 'Building analysis…', 'run');
+      const scored = P.scoreTest(test.responses || {}, keys, test.type);
+      const analysis = {
+        version: 1, testId: test.id, name: test.name, date: test.date, type: test.type, official: !!test.official,
+        generatedAt: new Date().toISOString(), model: `${setup.provider}/${setup.model}`,
+        score: scored.score, total: scored.total,
+        files: { qp: `${base}/qp.pdf`, solution: `${base}/solution.pdf` },
+        omr: { responses: test.responses || {}, tags: test.tags || {} },
+        keyMismatches: mismatches, missingKeys,
+        stats: computeStats(questions, P.SCORE_CORRECT, P.SCORE_WRONG),
+        summary: null,
+        questions,
+      };
+      try {
+        analysis.summary = await llmJson(summaryPrompt(analysis), setup, onWait);
+        progress('stats', 'Analysis and AI feedback ready.', 'done');
+      } catch (e) {
+        progress('stats', 'Analysis ready (AI feedback skipped: ' + e.message.slice(0, 80) + ').', 'warn');
+      }
+
+      // 5) Save to the vault (source of truth), then update this browser's copy of the test
+      progress('save', `Saving to GitHub (${vaultRepo()})…`, 'run');
+      if (!qp.fromVault) await vaultPut(`${base}/qp.pdf`, bufToB64(await qp.file.arrayBuffer()), `${test.id}: question paper`);
+      if (!sol.fromVault) await vaultPut(`${base}/solution.pdf`, bufToB64(await sol.file.arrayBuffer()), `${test.id}: answer key + solution`);
+      await vaultPut(`${base}/analysis.json`, textToB64(JSON.stringify(analysis, null, 1)), `${test.id}: analysis + mistakes`);
+      const index = (await vaultGetJson('index.json')) || [];
+      const entry = indexEntry(analysis);
+      const at = index.findIndex((x) => x.testId === test.id);
+      if (at >= 0) index[at] = entry; else index.push(entry);
+      await vaultPut('index.json', textToB64(JSON.stringify(index, null, 1)), `index: ${test.id}`);
+      cache.set(test.id, analysis);
+      indexCache = index;
+      progress('save', 'Saved to GitHub.', 'done');
+
+      const tests = P.pGetTests();
+      const t = tests.find((x) => x.id === test.id);
+      if (t) {
+        t.keys = { ...(t.keys || {}), ...keys };
+        t.subjects = t.subjects || {};
+        questions.forEach((q) => {
+          const i = q.q - 1;
+          if (q.subject && !(t.subjects[i] && t.subjects[i].subject)) t.subjects[i] = { subject: q.subject, theme: q.theme, subtheme: q.topic };
+        });
+        t.scored = P.scoreTest(t.responses || {}, t.keys, t.type);
+        t.vaultAnalysis = `${base}/analysis.json`;
+        P.pSaveTests(tests);
+      }
+      renderReport($id('pp-report'), analysis);
+    } catch (e) {
+      console.error(e);
+      progress('fail', e.message, 'error');
+    } finally {
+      btn.disabled = false;
+      steps = steps.filter((s) => s.id !== 'wait');
+    }
+  }
+
+  function indexEntry(a) {
+    const o = a.stats.overall;
+    return {
+      testId: a.testId, name: a.name, date: a.date, type: a.type, score: a.score, total: a.total,
+      counts: { wrong: o.wrong - o.overconfident, overconfident: o.overconfident, lucky: o.lucky, unmarked: o.unmarked, left: o.left },
+      generatedAt: a.generatedAt,
+    };
+  }
+
+  // =====================================================================
+  // Rendering helpers
+  // =====================================================================
+  const TONES = 6;
+  function toneOf(s) {
+    let h = 0;
+    for (const ch of String(s)) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+    return h % TONES;
+  }
+  const tagChips = (q) => q.tags.map((t) => `<span class="tag-chip tag-${esc(t)}">${esc(t === 'T' && q.trickRef ? 'T:' + q.trickRef : t)}</span>`).join('');
+  const bar = (p, cls) => `<span class="pp-bar"><span class="${cls}" style="width:${Math.max(0, Math.min(100, p))}%"></span></span>`;
+
+  function renderReport(el, a) {
+    const s = a.stats;
+    const o = s.overall;
+    const acc = pct(o.correct, o.attempted);
+    const sum = a.summary || {};
+    const levelRows = LEVELS.map((l) => ({ l, c: s.byLevel[l] })).filter((r) => r.c.attempted)
+      .map(({ l, c }) => {
+        const a2 = pct(c.correct, c.attempted);
+        const verdict = l === 'E3'
+          ? (c.wrong ? `${c.wrong} wrong though sure` : 'all correct')
+          : l === 'untagged' ? 'tag these next time'
+          : (a2 / 100 >= s.breakEven ? '✅ guessing paid' : '⛔ cost you marks');
+        return `<tr><td>${esc(LEVEL_LABEL[l])}</td><td>${c.attempted}</td><td>${bar(a2, 'pp-fill')} ${a2}%</td><td class="${c.net >= 0 ? 'pp-pos' : 'pp-neg'}">${c.net}</td><td>${esc(verdict)}</td></tr>`;
+      }).join('');
+    const addonRows = [['T', 'T · Trick'], ['R', 'R · Revised']].filter(([k]) => s.addons[k].attempted)
+      .map(([k, label]) => {
+        const c = s.addons[k];
+        return `<tr><td>${label}</td><td>${c.attempted}</td><td>${bar(pct(c.correct, c.attempted), 'pp-fill')} ${pct(c.correct, c.attempted)}%</td><td class="${c.net >= 0 ? 'pp-pos' : 'pp-neg'}">${c.net}</td><td></td></tr>`;
+      }).join('');
+    const subjRows = Object.entries(s.bySubject).sort((x, y) => y[1].total - x[1].total).map(([name, c]) => {
+      const a2 = pct(c.correct, c.attempted);
+      return `<tr class="pp-tone-${toneOf(name)}"><td><span class="pp-dot"></span>${esc(name)}</td><td>${c.attempted}/${c.total}</td><td>${bar(a2, 'pp-fill')} ${a2}%</td><td class="${c.net >= 0 ? 'pp-pos' : 'pp-neg'}">${c.net}</td><td>${c.wrong - c.overconfident || ''}</td><td>${c.overconfident || ''}</td><td>${c.lucky || ''}</td><td>${c.left || ''}</td></tr>`;
+    }).join('');
+    const warn = [];
+    if (a.missingKeys.length) warn.push(`No answer found for Q${a.missingKeys.join(', Q')}. Enter them in the Answer Key pane and run again.`);
+    if (a.keyMismatches.length) warn.push(`Your manual key differs from the solution PDF for Q${a.keyMismatches.join(', Q')}. Your manual key was used; please double-check.`);
+    const untagged = s.byLevel.untagged.attempted;
+    if (untagged) warn.push(`${untagged} attempted questions have no E tag. Correct ones are listed as ❔ Unmarked in the Mistake Book; tag every attempt next time.`);
+
+    el.innerHTML = `
+      <div class="pp-report">
+        <div class="pp-report-head">
+          <div><div class="pp-kicker">${esc(a.type)} · ${esc(a.date)}${a.official ? ' · Official' : ''}</div><h3>${esc(a.name)}</h3></div>
+          <div class="pp-actions">
+            <button class="p-btn p-btn-ghost" data-pdf="${esc(a.files.qp)}">📄 QP</button>
+            <button class="p-btn p-btn-ghost" data-pdf="${esc(a.files.solution)}">🔑 Solution</button>
+            <button class="p-btn p-btn-primary" data-open-mb="${esc(a.testId)}">📕 Open in Mistake Book</button>
+          </div>
+        </div>
+        <div class="pp-stats">
+          <div class="pp-stat pp-stat-main"><b>${a.score}</b><span>/ ${a.total} marks</span></div>
+          <div class="pp-stat"><b>${acc}%</b><span>accuracy (${o.correct}/${o.attempted})</span></div>
+          <div class="pp-stat pp-s-wrong"><b>${o.wrong - o.overconfident}</b><span>❌ wrong</span></div>
+          <div class="pp-stat pp-s-over"><b>${o.overconfident}</b><span>⚠️ overconfident</span></div>
+          <div class="pp-stat pp-s-lucky"><b>${o.lucky}</b><span>🍀 lucky (${o.lucky * api().SCORE_CORRECT} fragile marks)</span></div>
+          <div class="pp-stat pp-s-unmarked"><b>${o.unmarked}</b><span>❔ unmarked (correct, no tag)</span></div>
+          <div class="pp-stat pp-s-left"><b>${o.left}</b><span>⬜ left</span></div>
+        </div>
+        ${sum.headline ? `<div class="pp-card pp-ai"><div class="pp-ai-head">🤖 ${esc(sum.headline)}</div>
+          <div class="pp-ai-grid"><div><b>Insights</b><ul>${(sum.insights || []).map((x) => `<li>${esc(x)}</li>`).join('')}</ul></div>
+          <div><b>Next test</b><ul>${(sum.actions || []).map((x) => `<li>${esc(x)}</li>`).join('')}</ul></div></div></div>` : ''}
+        ${warn.length ? `<div class="pp-card pp-warn">${warn.map((w) => `<div>⚠️ ${esc(w)}</div>`).join('')}</div>` : ''}
+        <div class="pp-card"><b>Confidence vs result</b> <span class="pp-muted">A guess pays off above ${Math.round(s.breakEven * 100)}% accuracy.</span>
+          <table class="pp-table"><tr><th>Tag</th><th>Attempted</th><th>Accuracy</th><th>Net marks</th><th></th></tr>${levelRows}${addonRows}</table></div>
+        <div class="pp-card"><b>Subjects</b>
+          <table class="pp-table"><tr><th>Subject</th><th>Att./Total</th><th>Accuracy</th><th>Net</th><th>❌</th><th>⚠️</th><th>🍀</th><th>⬜</th></tr>${subjRows}</table></div>
+        ${s.weakTopics.length ? `<div class="pp-card"><b>Weak topics</b><div class="pp-weak">${s.weakTopics.map((t) =>
+          `<span class="pp-weak-item">${esc(t.label)} <em>${[t.wrong && `❌${t.wrong}`, t.overconfident && `⚠️${t.overconfident}`, t.lucky && `🍀${t.lucky}`, t.left && `⬜${t.left}`].filter(Boolean).join(' ')}</em></span>`).join('')}</div></div>` : ''}
+        <div class="pp-muted pp-foot">Generated ${esc(new Date(a.generatedAt).toLocaleString())} with ${esc(a.model)} · saved in ${esc(vaultRepo())}/tests/${esc(a.testId)}/</div>
+      </div>`;
+  }
+
+  // =====================================================================
+  // Analyse Test pane
+  // =====================================================================
+  function testOptions() {
+    const P = api();
+    const deleted = P.pGetDeleted();
+    return P.pGetTests().filter((t) => !deleted.includes(t.id)).sort((a, b) => new Date(b.date) - new Date(a.date))
+      .map((t) => {
+        const n = t.type === 'CSAT' ? 80 : 100;
+        const done = t.vaultAnalysis ? ' · ✅ analysed' : '';
+        return `<option value="${esc(t.id)}">${esc(t.id)} · ${esc(t.name)} · ${esc(t.date)} · ${Object.keys(t.responses || {}).length}/${n} answered${done}</option>`;
+      }).join('');
+  }
+
+  function renderAnalysePane() {
+    const el = $id('pane-analyse');
+    if (!el) return;
+    el.innerHTML = `
+      <div class="pp-hero">
+        <div class="pp-hero-icon">🧪</div>
+        <div><h3>Analyse a test</h3><p>Pick a test you filled in the OMR sheet, upload its question paper and answer key + solution. You get a full analysis and a Mistake Book entry, saved to GitHub.</p></div>
+      </div>
+      <div class="pp-steps">
+        <div class="pp-card"><div class="pp-step-no">1</div><div class="pp-step-body">
+          <div class="p-label">Test (from your OMR entries)</div>
+          <select id="pp-test" class="p-select" style="width:100%;">${testOptions() || '<option value="">No tests yet: fill the OMR sheet first</option>'}</select>
+        </div></div>
+        <div class="pp-card"><div class="pp-step-no">2</div><div class="pp-step-body">
+          <div class="pp-files">
+            <label class="pp-drop"><span>📄 Question paper PDF</span><input type="file" id="pp-qp" accept="application/pdf" /><em id="pp-qp-name">Choose file</em></label>
+            <label class="pp-drop"><span>🔑 Answer key + solution PDF</span><input type="file" id="pp-sol" accept="application/pdf" /><em id="pp-sol-name">Choose file</em></label>
+          </div>
+          <div class="pp-muted">Re-running a test? Leave these empty to reuse the PDFs already in GitHub.</div>
+        </div></div>
+        <div class="pp-card"><div class="pp-step-no">3</div><div class="pp-step-body">
+          <button class="p-btn p-btn-primary" id="pp-run">Run analysis →</button>
+          <span class="pp-muted">Uses the AI provider/model picked at the top right.</span>
+          <details class="pp-vault"><summary>GitHub vault: <b id="pp-vault-name">${esc(vaultRepo())}</b> <span id="pp-vault-status"></span></summary>
+            <div class="pp-vault-body">
+              <input id="pp-vault-input" class="p-input" value="${esc(vaultRepo())}" placeholder="owner/repo" />
+              <button class="p-btn p-btn-ghost" id="pp-vault-check">Test connection</button>
+              <div class="pp-muted">Create this as a <b>private</b> repo on GitHub. The GitHub token in Settings must have the <code>repo</code> scope (or Contents read/write on this repo).</div>
+            </div>
+          </details>
+        </div></div>
+      </div>
+      <div id="pp-progress" class="pp-progress"></div>
+      <div id="pp-report"></div>
+      <details class="pp-card pp-past" id="pp-past"><summary>📚 Past analyses (from GitHub)</summary><div id="pp-past-list" class="pp-muted">Open to load…</div></details>`;
+
+    ['qp', 'sol'].forEach((k) => {
+      $id('pp-' + k).addEventListener('change', (e) => {
+        $id(`pp-${k}-name`).textContent = e.target.files[0] ? e.target.files[0].name : 'Choose file';
+      });
+    });
+    $id('pp-run').addEventListener('click', runPipeline);
+    $id('pp-vault-input').addEventListener('change', (e) => {
+      localStorage.setItem(VAULT_KEY, e.target.value.trim() || DEFAULT_VAULT);
+      $id('pp-vault-name').textContent = vaultRepo();
+      indexCache = null;
+      cache.clear();
+    });
+    $id('pp-vault-check').addEventListener('click', async () => {
+      $id('pp-vault-status').textContent = '…';
+      const r = await checkVault().catch((e) => ({ ok: false, msg: e.message }));
+      $id('pp-vault-status').textContent = (r.ok ? '✅ ' : '⛔ ') + r.msg;
+    });
+    $id('pp-past').addEventListener('toggle', async (e) => {
+      if (!e.target.open) return;
+      const list = $id('pp-past-list');
+      list.textContent = 'Loading…';
+      try {
+        const index = await loadIndex(true);
+        list.innerHTML = index.length
+          ? index.slice().sort((a, b) => new Date(b.date) - new Date(a.date)).map((x) =>
+              `<button class="pp-past-item" data-past="${esc(x.testId)}"><b>${esc(x.name)}</b> <span>${esc(x.type)} · ${esc(x.date)} · ${x.score}/${x.total}</span></button>`).join('')
+          : 'No analyses saved yet.';
+      } catch (err) { list.textContent = err.message; }
+    });
+  }
+
+  // =====================================================================
+  // Mistake Book pane
+  // =====================================================================
+  const cache = new Map();
+  let indexCache = null;
+  const mb = { test: '', bucket: '', subject: '', theme: '', q: '' };
+
+  async function loadIndex(force) {
+    if (!indexCache || force) indexCache = (await vaultGetJson('index.json')) || [];
+    return indexCache;
+  }
+  async function loadAnalysis(testId) {
+    if (!cache.has(testId)) cache.set(testId, await vaultGetJson(`tests/${testId}/analysis.json`));
+    return cache.get(testId);
+  }
+
+  async function renderMistakePane(force) {
+    const el = $id('pane-mistakes');
+    if (!el) return;
+    el.innerHTML = '<div class="pp-muted" style="padding:16px;">Loading your Mistake Book from GitHub…</div>';
+    try {
+      const index = await loadIndex(force);
+      if (force) cache.clear();
+      const analyses = (await Promise.all(index.map((x) => loadAnalysis(x.testId).catch(() => null)))).filter(Boolean);
+      drawMistakes(el, analyses);
+    } catch (e) {
+      el.innerHTML = `<div class="pp-card pp-warn" style="margin:16px;">⛔ ${esc(e.message)}</div>`;
+    }
+  }
+
+  function chipRow(label, key, options, current) {
+    if (!options.length) return '';
+    return `<div class="pp-chip-row"><span class="pp-chip-label">${label}</span>
+      <button class="pp-chip ${current === '' ? 'active' : ''}" data-f="${key}" data-v="">All</button>
+      ${options.map((o) => `<button class="pp-chip ${current === o.v ? 'active' : ''} ${o.cls || ''}" data-f="${key}" data-v="${esc(o.v)}">${esc(o.label)} <span>${o.n}</span></button>`).join('')}</div>`;
+  }
+
+  function countBy(items, pick) {
+    const m = new Map();
+    items.forEach((x) => { const k = pick(x); if (k) m.set(k, (m.get(k) || 0) + 1); });
+    return [...m.entries()].sort((a, b) => b[1] - a[1]);
+  }
+
+  function drawMistakes(el, analyses) {
+    const all = [];
+    analyses.forEach((a) => a.questions.forEach((q) => {
+      if (BOOK_BUCKETS.includes(q.bucket)) all.push({ ...q, testId: a.testId, testName: a.name, testDate: a.date, subject: q.subject || 'Unclassified', theme: q.theme || q.topic || 'General' });
+    }));
+    const inTest = all.filter((x) => !mb.test || x.testId === mb.test);
+    // "All" = things to learn from; E3 + correct appears only under its own chip.
+    const inBucket = inTest.filter((x) => (mb.bucket ? x.bucket === mb.bucket : x.bucket !== 'solid'));
+    const mistakeCount = all.filter((x) => x.bucket !== 'solid').length;
+    const inSubject = inBucket.filter((x) => !mb.subject || x.subject === mb.subject);
+    const needle = mb.q.trim().toLowerCase();
+    const shown = inSubject.filter((x) => (!mb.theme || x.theme === mb.theme)
+      && (!needle || `${x.question} ${x.topic} ${x.explanation} ${x.theme}`.toLowerCase().includes(needle)));
+
+    const testOpts = analyses.slice().sort((a, b) => new Date(b.date) - new Date(a.date)).map((a) => ({
+      v: a.testId, label: `${a.name} (${a.date})`, n: all.filter((x) => x.testId === a.testId && x.bucket !== 'solid').length,
+    }));
+    const bucketOpts = BOOK_BUCKETS.map((b) => ({ v: b, label: `${BUCKETS[b].icon} ${BUCKETS[b].label}`, n: inTest.filter((x) => x.bucket === b).length, cls: 'pp-b-' + b })).filter((o) => o.n);
+    const subjOpts = countBy(inBucket, (x) => x.subject).map(([v, n]) => ({ v, label: v, n, cls: 'pp-tone-' + toneOf(v) }));
+    const themeOpts = mb.subject ? countBy(inSubject, (x) => x.theme).map(([v, n]) => ({ v, label: v, n })) : [];
+
+    // Group: subject → theme, biggest groups first
+    const countIn = (themes) => [...themes.values()].reduce((n, l) => n + l.length, 0);
+    const groups = new Map();
+    shown.forEach((x) => {
+      if (!groups.has(x.subject)) groups.set(x.subject, new Map());
+      const g = groups.get(x.subject);
+      if (!g.has(x.theme)) g.set(x.theme, []);
+      g.get(x.theme).push(x);
+    });
+
+    const card = (x) => {
+      const opts = x.options && typeof x.options === 'object'
+        ? `<ol class="pp-opts">${['A', 'B', 'C', 'D'].filter((k) => x.options[k]).map((k) => {
+            const cls = k === x.key ? 'pp-opt-key' : k === x.response ? 'pp-opt-mine' : '';
+            const mark = k === x.key ? ' ✓' : k === x.response ? ' ✗ your answer' : '';
+            return `<li class="${cls}"><b>${k}.</b> ${esc(x.options[k])}<em>${mark}</em></li>`;
+          }).join('')}</ol>`
+        : '';
+      return `<article class="pp-mcard pp-tone-${toneOf(x.subject)}">
+        <header><span class="pp-bucket pp-b-${x.bucket}" title="${esc(BUCKETS[x.bucket].hint)}">${BUCKETS[x.bucket].icon} ${BUCKETS[x.bucket].label}</span>
+          <span class="pp-mq">Q${x.q}</span>${tagChips(x)}<span class="pp-mtest">${esc(x.testName)}</span></header>
+        <div class="pp-mquestion">${esc(x.question || '(question text not found in the PDF)')}</div>
+        ${opts}
+        <div class="pp-manswer">Your answer: <b class="${x.response && x.response !== x.key ? 'pp-neg' : ''}">${esc(x.response || '—')}</b> · Correct: <b class="pp-pos">${esc(x.key)}</b>${x.topic ? ` · <span class="pp-muted">${esc(x.topic)}</span>` : ''}</div>
+        ${x.explanation ? `<details class="pp-mexp"><summary>Explanation</summary><p>${esc(x.explanation)}</p></details>` : ''}
+      </article>`;
+    };
+
+    el.innerHTML = `
+      <div class="pp-hero pp-hero-mb">
+        <div class="pp-hero-icon">📕</div>
+        <div><h3>Mistake Book</h3><p>${mistakeCount} questions to learn from across ${analyses.length} test${analyses.length === 1 ? '' : 's'}: wrong, overconfident, lucky, unmarked and left. Pick ✅ Sure &amp; correct to review your E3 answers.</p></div>
+        <button class="p-btn p-btn-ghost" id="pp-mb-refresh">↻ Refresh</button>
+      </div>
+      ${analyses.length ? `
+      <div class="pp-filters">
+        <input id="pp-mb-search" class="p-input" placeholder="Search question, topic, explanation…" value="${esc(mb.q)}" />
+        ${chipRow('Test', 'test', testOpts, mb.test)}
+        ${chipRow('Type', 'bucket', bucketOpts, mb.bucket)}
+        ${chipRow('Subject', 'subject', subjOpts, mb.subject)}
+        ${chipRow('Theme', 'theme', themeOpts, mb.theme)}
+      </div>
+      <div class="pp-muted" style="margin:6px 2px 10px;">Showing ${shown.length}</div>
+      ${[...groups.entries()].sort((a, b) => countIn(b[1]) - countIn(a[1])).map(([subj, themes]) => `
+        <section class="pp-group pp-tone-${toneOf(subj)}">
+          <h4><span class="pp-dot"></span>${esc(subj)} <span class="pp-muted">${countIn(themes)}</span></h4>
+          ${[...themes.entries()].sort((a, b) => b[1].length - a[1].length).map(([theme, list]) => `
+            <div class="pp-theme"><div class="pp-theme-title">${esc(theme)} <span class="pp-muted">${list.length}</span></div>
+              <div class="pp-mgrid">${list.sort((a, b) => BOOK_BUCKETS.indexOf(a.bucket) - BOOK_BUCKETS.indexOf(b.bucket)).map(card).join('')}</div></div>`).join('')}
+        </section>`).join('') || '<div class="pp-muted" style="padding:12px;">Nothing matches these filters.</div>'}`
+      : '<div class="pp-card" style="margin:16px;">No tests analysed yet. Use <b>🧪 Analyse Test</b> to add your first one.</div>'}`;
+
+    $id('pp-mb-refresh').addEventListener('click', () => renderMistakePane(true));
+    el.querySelectorAll('.pp-chip').forEach((b) => b.addEventListener('click', () => {
+      const f = b.dataset.f;
+      mb[f] = b.dataset.v;
+      if (f === 'test' || f === 'bucket') { mb.subject = ''; mb.theme = ''; }
+      if (f === 'subject') mb.theme = '';
+      drawMistakes(el, analyses);
+    }));
+    const search = $id('pp-mb-search');
+    if (search) {
+      search.addEventListener('input', () => {
+        mb.q = search.value;
+        const pos = search.selectionStart;
+        drawMistakes(el, analyses);
+        const again = $id('pp-mb-search');
+        again.focus();
+        again.setSelectionRange(pos, pos);
+      });
+    }
+  }
+
+  // =====================================================================
+  // Wiring
+  // =====================================================================
+  function showPane(name) {
+    const btn = document.querySelector(`.prelims-sub-btn[data-pane="${name}"]`);
+    if (btn) btn.click();
+  }
+
+  function init() {
+    if (!api()) { console.warn('PrelimsAPI missing: prelims-pipeline.js loaded before index.html main script?'); return; }
+    document.querySelectorAll('.prelims-sub-btn[data-pane="analyse"]').forEach((b) => b.addEventListener('click', renderAnalysePane));
+    document.querySelectorAll('.prelims-sub-btn[data-pane="mistakes"]').forEach((b) => b.addEventListener('click', () => renderMistakePane(false)));
+    // Buttons inside rendered reports (delegated: reports are re-rendered often).
+    document.addEventListener('click', async (e) => {
+      const pdf = e.target.closest('[data-pdf]');
+      if (pdf) { openVaultPdf(pdf.dataset.pdf); return; }
+      const open = e.target.closest('[data-open-mb]');
+      if (open) { mb.test = open.dataset.openMb; mb.bucket = ''; mb.subject = ''; mb.theme = ''; showPane('mistakes'); return; }
+      const past = e.target.closest('[data-past]');
+      if (past) {
+        try { renderReport($id('pp-report'), await loadAnalysis(past.dataset.past)); $id('pp-report').scrollIntoView({ behavior: 'smooth' }); }
+        catch (err) { alert(err.message); }
+      }
+    });
+  }
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
+})();
