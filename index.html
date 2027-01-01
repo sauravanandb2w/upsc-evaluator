@@ -6938,7 +6938,8 @@ function loadAKSheet() {
   if (!test) { alert('Test not found.'); return; }
   akData = {
     testId,
-    keys:       test.keys       ? { ...test.keys }                              : {},
+    // Only keys you typed. (Older analyses copied AI-read keys into test.keys; those start blank here.)
+    keys:       test.keys && (test.keysManual || !test.vaultAnalysis) ? { ...test.keys } : {},
     subjects:   test.subjects   ? JSON.parse(JSON.stringify(test.subjects))     : {},
     notes:      test.notes      ? JSON.parse(JSON.stringify(test.notes))        : {},
     bookmarks:  test.bookmarks  ? JSON.parse(JSON.stringify(test.bookmarks))    : {},
@@ -6984,13 +6985,17 @@ function submitAnswerKey() {
     if (!confirm(`Only ${answeredKeys}/${n} keys entered. Submit anyway?`)) return;
   }
   test.keys       = { ...akData.keys };
+  test.keysManual = true;
   test.subjects   = JSON.parse(JSON.stringify(akData.subjects));
   test.notes      = JSON.parse(JSON.stringify(akData.notes));
   test.bookmarks  = JSON.parse(JSON.stringify(akData.bookmarks));
   test.importance = JSON.parse(JSON.stringify(akData.importance));
   test.qPdf  = document.getElementById('p-ak-qpdf').value.trim();
   test.akPdf = document.getElementById('p-ak-akpdf').value.trim();
-  test.scored = scoreTest(test.responses, akData.keys, test.type, test.numQ);
+  // Blanks fall back to the key the analysis read from the solution PDF.
+  const merged = { ...(test.aiKeys || {}) };
+  Object.entries(akData.keys).forEach(([i, k]) => { if (k) merged[i] = k; });
+  test.scored = scoreTest(test.responses, merged, test.type, test.numQ);
   tests[idx] = test;
   pSaveTests(tests);
 
@@ -7019,8 +7024,16 @@ function submitAnswerKey() {
           title="Q${s.from}-${s.to}: ${s.c}✅ ${s.w}❌ ${s.u}⬜">${s.c}/5</div>`
       ).join('')}</div>
     </div>
+    ${test.vaultAnalysis ? '<div id="p-ak-rescore" style="margin-top:10px;font-size:12px;">🔁 Updating the saved analysis with this key…</div>' : ''}
   `;
   document.getElementById('p-ak-container').style.display = 'none';
+  // Already analysed: re-score the saved analysis (report, books, Progress) with this key. No AI calls.
+  if (test.vaultAnalysis && window.PrelimsPipeline) {
+    const note = document.getElementById('p-ak-rescore');
+    window.PrelimsPipeline.rescore(test.id)
+      .then((r) => { note.textContent = window.PrelimsPipeline.rescoreText(r); })
+      .catch((e) => { note.textContent = `⚠️ Analysis not updated: ${e.message}. Open 🧪 Analyse → 🔁 Re-score with my key to try again.`; });
+  }
 }
 
 // =====================================================================

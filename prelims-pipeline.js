@@ -304,7 +304,33 @@
     return out;
   }
 
-  window.PrelimsPipelineCore = { locateBlocks, normAnswer, chunkPages, mergeItems, levelOf, bucketOf, computeStats, attemptVerdict, aggregateProgress, todayStr, addDays, isDue, reviewItem, mergeMprog, REASONS };
+  /**
+   * Reads the answer straight from a question's verbatim solution block ("Ans: (b)", "Answer) c", "Correct option: C").
+   * Returns the letter only when the block states exactly one; '' if none or conflicting. No AI involved.
+   */
+  function keyFromBlock(text) {
+    const s = String(text || '');
+    const label = String.raw`\b(?:correct\s+(?:answer|option)|right\s+(?:answer|option)|answer|ans)\b\s*(?:is\b)?\s*[:\-–.)=]*\s*(?:option\s*)?`;
+    const found = new Set();
+    const bracketed = new RegExp(label + String.raw`[(\[]\s*([a-d1-4])\s*[)\]]`, 'gi');
+    const bare = new RegExp(label + String.raw`([a-d1-4])(?![a-z0-9])([ \t]*[a-z]{2})?`, 'gi');
+    for (const re of [bracketed, bare]) {
+      let m;
+      while ((m = re.exec(s))) {
+        if (m[2] && /^[ \t]*[a-z]{2}/.test(m[2])) continue; // "the answer is a combination…" (lowercase word follows)
+        const a = normAnswer(m[1]); if (a) found.add(a);
+      }
+    }
+    return found.size === 1 ? [...found][0] : '';
+  }
+
+  /** The question number a solution block starts with ("Q.12)", "12.", "Question 12:"), or 0 if it doesn't start with one. */
+  function blockNumber(text) {
+    const m = /^\s*(?:Q(?:uestion)?\s*(?:no)?\s*[.:]?\s*)?(\d{1,3})\s*[).:\-]/i.exec(String(text || ''));
+    return m ? Number(m[1]) : 0;
+  }
+
+  window.PrelimsPipelineCore = { keyFromBlock, blockNumber, locateBlocks, normAnswer, chunkPages, mergeItems, levelOf, bucketOf, computeStats, attemptVerdict, aggregateProgress, todayStr, addDays, isDue, reviewItem, mergeMprog, REASONS };
 
   // =====================================================================
   // GitHub vault (private repo, contents API)
@@ -506,6 +532,14 @@
   window.PrelimsPipelineCore.runScheduled = runScheduled;
   window.PrelimsPipelineCore.vaultPut = vaultPut;
   // Used by the Mains evaluator in index.html.
+  function rescoreText(r) {
+    return `🔁 Re-scored: ${r.before} → ${r.after}/${r.analysis.total}` +
+      (r.changed.length ? ` · ${r.changed.length} questions changed (Q${r.changed.join(', Q')})` : ' · nothing changed') +
+      (r.mismatches.length ? ` · your key differs from the solution PDF on Q${r.mismatches.join(', Q')}` : '') +
+      (r.missingKeys.length ? ` · still no key for Q${r.missingKeys.join(', Q')}` : '') + ' · saved to GitHub.';
+  }
+  window.PrelimsPipeline = { rescore: (id) => rescore(id), rescoreText: (r) => rescoreText(r) };
+
   window.PrelimsVault = { saveMainsEvaluation, syncMainsHistory, openVaultFile, repo: vaultRepo };
 
   // =====================================================================
@@ -1141,11 +1175,12 @@ DATA: ${JSON.stringify(compact)}`;
       if (!Object.keys(sol_).length) throw new Error('The AI returned no answers for any part. See the log above; try again in a few minutes or pick another model.');
 
       // Manual keys (Answer Key pane) win; extracted keys fill the gaps.
+      const manualKeys = manualKeysOf(test);
       const keys = {};
       const mismatches = [];
       const missingKeys = [];
       for (let i = 0; i < n; i++) {
-        const manual = normAnswer(test.keys && test.keys[i]);
+        const manual = normAnswer(manualKeys[i]);
         const extracted = sol_[i + 1] && sol_[i + 1].answer;
         if (manual && extracted && manual !== extracted) mismatches.push(i + 1);
         const k = manual || extracted || '';
@@ -1170,6 +1205,27 @@ DATA: ${JSON.stringify(compact)}`;
       const blocks = locateBlocks(solPages.join('\n'), starts);
       questions.forEach((q) => { if (blocks[q.q]) q.solutionText = blocks[q.q]; });
       liveLog(`📄 Exact solution text matched for ${Object.keys(blocks).length}/${n} questions`, Object.keys(blocks).length >= n * 0.8 ? 'ok' : 'warn');
+
+      // Key check without AI: read "Ans: (b)" from each verbatim block. The printed answer beats the AI's reading.
+      const keyCheck = { verified: 0, corrected: [], aiOnly: [] };
+      questions.forEach((q) => {
+        const manual = normAnswer(manualKeys[q.q - 1]);
+        const bn = blockNumber(q.solutionText);
+        const printed = q.solutionText && (!bn || bn === q.q) ? keyFromBlock(q.solutionText) : '';
+        q.aiKey = (sol_[q.q] && sol_[q.q].answer) || '';
+        q.printedKey = printed;
+        if (manual) return;
+        if (!printed) { if (q.key) keyCheck.aiOnly.push(q.q); return; }
+        if (printed === q.key) { keyCheck.verified++; return; }
+        keyCheck.corrected.push(`Q${q.q} ${q.key || '–'}→${printed}`);
+        q.key = printed;
+        keys[q.q - 1] = printed;
+        q.bucket = bucketOf(q.response, printed, q.tags, P.SURE_TAGS, P.UNSURE_TAGS);
+      });
+      liveLog(`🔎 Key check (read from the PDF text, no AI): ${keyCheck.verified} confirmed` +
+        (keyCheck.corrected.length ? ` · ${keyCheck.corrected.length} AI answers corrected: ${keyCheck.corrected.join(', ')}` : '') +
+        (keyCheck.aiOnly.length ? ` · ${keyCheck.aiOnly.length} not printed in a readable form, AI answer kept: Q${keyCheck.aiOnly.join(', Q')}` : ''),
+        keyCheck.corrected.length || keyCheck.aiOnly.length > n * 0.2 ? 'warn' : 'ok');
 
       // 3) Full question text + options, only for Mistake Book questions
       // Every question with a key, so E3 (sure & correct) questions can be reviewed in the Mistake Book too.
@@ -1253,7 +1309,7 @@ DATA: ${JSON.stringify(compact)}`;
         score: scored.score, total: scored.total,
         files: { qp: `${base}/qp.pdf`, solution: `${base}/solution.pdf` },
         omr: { responses: test.responses || {}, tags: test.tags || {} },
-        keyMismatches: mismatches, missingKeys,
+        keyMismatches: mismatches, missingKeys, keyCheck,
         stats: computeStats(questions, P.SCORE_CORRECT, P.SCORE_WRONG),
         summary: null,
         questions,
@@ -1310,13 +1366,13 @@ DATA: ${JSON.stringify(compact)}`;
       const tests = P.pGetTests();
       const t = tests.find((x) => x.id === test.id);
       if (t) {
-        t.keys = { ...(t.keys || {}), ...keys };
+        t.aiKeys = { ...keys }; // what the analysis used; your typed key (t.keys) stays untouched
         t.subjects = t.subjects || {};
         questions.forEach((q) => {
           const i = q.q - 1;
           if (q.subject && !(t.subjects[i] && t.subjects[i].subject)) t.subjects[i] = { subject: q.subject, theme: q.theme, subtheme: q.topic };
         });
-        t.scored = P.scoreTest(t.responses || {}, t.keys, t.type, t.numQ);
+        t.scored = P.scoreTest(t.responses || {}, keys, t.type, t.numQ);
         t.vaultAnalysis = `${base}/analysis.json`;
         P.pSaveTests(tests);
       }
@@ -1393,6 +1449,65 @@ DATA: ${JSON.stringify(compact)}`;
       summary: null,
       questions,
     };
+  }
+
+  /**
+   * Your typed answer key. Before keysManual existed, the analysis copied AI keys into test.keys, so for an
+   * already-analysed test those only count as yours once you submit the Answer Key pane.
+   */
+  function manualKeysOf(t) {
+    return t && (t.keysManual || !t.vaultAnalysis) ? (t.keys || {}) : {};
+  }
+
+  /**
+   * Re-score a saved analysis with your current answer key and OMR, no AI: rebuilds each question's key and
+   * category, the score and all stats, then saves analysis.json + index.json. Key priority: yours > printed in
+   * the solution PDF > AI's reading.
+   */
+  async function rescore(testId) {
+    const P = api();
+    const tests = P.pGetTests();
+    const t = tests.find((x) => x.id === testId);
+    if (!t) throw new Error('This test is not in this browser (Log Test history).');
+    const a = await loadAnalysis(testId);
+    if (!a) throw new Error('No saved analysis for this test yet. Run Analyse first.');
+    const manual = manualKeysOf(t);
+    const keys = {};
+    const mismatches = [];
+    const missingKeys = [];
+    const changed = [];
+    a.questions.forEach((q) => {
+      const i = q.q - 1;
+      const mine = normAnswer(manual[i]);
+      const fromPdf = q.printedKey || q.aiKey || (a.lite ? '' : q.key) || '';
+      const key = mine || fromPdf;
+      if (mine && fromPdf && mine !== fromPdf) mismatches.push(q.q);
+      if (!key) missingKeys.push(q.q);
+      const resp = normAnswer(t.responses && t.responses[i]);
+      const tags = P.getExamTags(t.tags, i);
+      const bucket = bucketOf(resp, key, tags, P.SURE_TAGS, P.UNSURE_TAGS);
+      if (key !== q.key || resp !== q.response || bucket !== q.bucket) changed.push(q.q);
+      Object.assign(q, { key, response: resp, tags, trickRef: P.getTrickRef(t.tags, i) || '', bucket });
+      if (key) keys[i] = key;
+    });
+    const scored = P.scoreTest(t.responses || {}, keys, a.type, a.numQ);
+    const before = a.score;
+    Object.assign(a, {
+      score: scored.score, total: scored.total, keyMismatches: mismatches, missingKeys,
+      omr: { responses: t.responses || {}, tags: t.tags || {} },
+      stats: computeStats(a.questions, P.SCORE_CORRECT, P.SCORE_WRONG), rescoredAt: new Date().toISOString(),
+    });
+    if (a.summary && before !== a.score) a.summary.staleScore = before;
+    await vaultPut(`tests/${testId}/analysis.json`, textToB64(JSON.stringify(a, null, 1)), `${testId}: re-scored with answer key`);
+    const index = await loadIndex(true);
+    const at = index.findIndex((x) => x.testId === testId);
+    if (at >= 0) index[at] = indexEntry(a); else index.push(indexEntry(a));
+    await vaultPut('index.json', textToB64(JSON.stringify(index, null, 1)), `index: ${testId} re-scored`);
+    cache.set(testId, a);
+    t.aiKeys = keys;
+    t.scored = scored;
+    P.pSaveTests(tests);
+    return { analysis: a, before, after: a.score, changed, mismatches, missingKeys };
   }
 
   function indexEntry(a) {
@@ -1476,6 +1591,7 @@ DATA: ${JSON.stringify(compact)}`;
           <div class="pp-actions">
             ${a.lite ? '<span class="pp-muted">Synced without PDFs</span>' : `<button class="p-btn p-btn-ghost" data-pdf="${esc(a.files.qp)}">📄 QP</button>
             <button class="p-btn p-btn-ghost" data-pdf="${esc(a.files.solution)}">🔑 Solution</button>`}
+            <button class="p-btn p-btn-ghost" data-rescore="${esc(a.testId)}" title="Uses your Answer Key (⋯ More → 🔑 Answer Key) and current OMR. No AI.">🔁 Re-score with my key</button>
             <button class="p-btn p-btn-primary" data-open-mb="${esc(a.testId)}">📕 Open in Mistake Book</button>
           </div>
         </div>
@@ -1488,7 +1604,8 @@ DATA: ${JSON.stringify(compact)}`;
           <div class="pp-stat pp-s-unmarked"><b>${o.unmarked}</b><span>❔ unmarked (correct, no tag)</span></div>
           <div class="pp-stat pp-s-left"><b>${o.left}</b><span>⬜ left</span></div>
         </div>
-        ${sum.headline ? `<div class="pp-card pp-ai"><div class="pp-ai-head">🤖 ${esc(sum.headline)}</div>
+        <div class="pp-rescore-msg pp-muted" data-rescore-msg="${esc(a.testId)}">${a.rescoredAt ? `🔁 Re-scored ${esc(new Date(a.rescoredAt).toLocaleString())} with your answer key.` : ''}</div>
+        ${sum.headline ? `<div class="pp-card pp-ai">${sum.staleScore != null ? `<div class="pp-muted">This feedback was written when the score was ${esc(sum.staleScore)}; the numbers above are current.</div>` : ''}<div class="pp-ai-head">🤖 ${esc(sum.headline)}</div>
           <div class="pp-ai-grid"><div><b>Insights</b><ul>${(sum.insights || []).map((x) => `<li>${esc(x)}</li>`).join('')}</ul></div>
           <div><b>Next test</b><ul>${(sum.actions || []).map((x) => `<li>${esc(x)}</li>`).join('')}</ul></div></div></div>` : ''}
         ${warn.length ? `<div class="pp-card pp-warn">${warn.map((w) => `<div>⚠️ ${esc(w)}</div>`).join('')}</div>` : ''}
@@ -2767,6 +2884,21 @@ DATA: ${JSON.stringify(compact)}`;
       if (pdf) { openVaultPdf(pdf.dataset.pdf); return; }
       const vf = e.target.closest('[data-vault-file]');
       if (vf) { e.stopPropagation(); openVaultFile(vf.dataset.vaultFile); return; }
+      const rs = e.target.closest('[data-rescore]');
+      if (rs) {
+        const id = rs.dataset.rescore;
+        const report = rs.closest('.pp-report');
+        const msg = report && report.querySelector('[data-rescore-msg]');
+        rs.disabled = true;
+        if (msg) msg.textContent = 'Re-scoring with your answer key…';
+        try {
+          const r = await rescore(id);
+          renderReport(report.parentElement, r.analysis);
+          const m2 = report.parentElement.querySelector('[data-rescore-msg]');
+          if (m2) m2.textContent = rescoreText(r);
+        } catch (err) { if (msg) msg.textContent = '⛔ ' + err.message; rs.disabled = false; }
+        return;
+      }
       const open = e.target.closest('[data-open-mb]');
       if (open) { Object.assign(mb, { test: open.dataset.openMb, bucket: '', subject: '', theme: '', tag: '', reason: '', rev: '', q: '' }); showPane('mistakes'); return; }
       const go = e.target.closest('[data-analyse-test]');
