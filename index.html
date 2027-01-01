@@ -6841,6 +6841,8 @@ function startOMR() {
   if (!date) { alert('Please select a test date.'); return; }
   const numQ = qCount(type, document.getElementById('p-numq')?.value);
   omrData = { type, numQ, date, name, official, responses:{}, tags:{} };
+  const savedMsg = document.getElementById('p-save-msg');
+  if (savedMsg) savedMsg.style.display = 'none';
   showOMRContainer(type, name, official);
   pSaveDraft({ ...omrData, _partial: true });
 }
@@ -6909,9 +6911,11 @@ function saveOMR() {
   document.getElementById('p-date').value = new Date().toISOString().slice(0,10);
   checkForDraft();
   const msg = document.getElementById('p-save-msg');
-  msg.textContent = `✅ Test "${id}" saved! Next: 🧪 Analyse → upload the question paper and solution PDFs.`;
+  // "Analyse this test now" is handled by prelims-pipeline.js (opens Analyse with this test picked).
+  msg.innerHTML = `✅ Test "${escapeHtml(id)}" saved. Have the question paper and solution PDFs?
+    <button type="button" class="p-btn p-btn-primary" data-analyse-test="${escapeHtml(id)}" style="margin-left:8px;">🧪 Analyse this test now →</button>
+    <span style="display:block;font-weight:400;font-size:12px;margin-top:4px;">No PDFs yet? Come back to 🧪 Analyse any time.</span>`;
   msg.style.display = '';
-  setTimeout(() => msg.style.display = 'none', 6000);
 }
 
 function loadAKSheet() {

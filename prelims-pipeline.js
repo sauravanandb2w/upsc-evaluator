@@ -92,8 +92,8 @@
   }
 
   function bucketOf(resp, key, tags, SURE, UNSURE) {
+    if (!key) return 'nokey'; // no answer key for this question (or it's beyond the test's real length)
     if (!resp) return 'left';
-    if (!key) return 'nokey';
     const sure = tags.some((t) => SURE.includes(t));
     const unsure = tags.some((t) => UNSURE.includes(t));
     if (resp !== key) return sure ? 'overconfident' : 'wrong';
@@ -552,6 +552,8 @@ DATA: ${JSON.stringify(compact)}`;
   // Pipeline run
   // =====================================================================
   let steps = [];
+  /** Test to pre-select when Analyse opens (set by Log Test's "Analyse this test now →"). */
+  let pendingTestId = null;
   function progress(id, text, state) {
     const s = steps.find((x) => x.id === id);
     if (s) Object.assign(s, { text, state });
@@ -733,9 +735,19 @@ DATA: ${JSON.stringify(compact)}`;
    * "Lite" analysis from what this browser already has (OMR, manual key, manual subjects), with no PDFs or AI.
    * Used by "Sync old tests" so Progress covers your full history. Re-running Analyse Test later replaces it.
    */
+  /** Old tests (saved before "Number of questions" existed): last question that has a key or an answer. */
+  function inferQCount(test) {
+    const P = api();
+    if (test.numQ) return P.qCount(test.type, test.numQ);
+    const idx = [...Object.keys(test.keys || {}), ...Object.keys(test.responses || {})].map(Number).filter((i) => i >= 0);
+    return idx.length ? Math.min(160, Math.max(...idx) + 1) : P.qCount(test.type);
+  }
+
+  const LITE_VERSION = 2; // bump to rebuild synced tests when the sync logic changes
+
   function liteAnalysis(test) {
     const P = api();
-    const n = P.qCount(test.type, test.numQ);
+    const n = inferQCount(test);
     const keys = {};
     const missingKeys = [];
     for (let i = 0; i < n; i++) {
@@ -749,7 +761,7 @@ DATA: ${JSON.stringify(compact)}`;
     const questions = buildQuestions(test, keys, info);
     const scored = P.scoreTest(test.responses || {}, keys, test.type, test.numQ);
     return {
-      version: 1, lite: true, testId: test.id, ...detailsOf(test), type: test.type, numQ: n,
+      version: 1, lite: true, liteVersion: LITE_VERSION, testId: test.id, ...detailsOf(test), type: test.type, numQ: n,
       generatedAt: new Date().toISOString(), model: 'none (synced from this browser)',
       score: scored.score, total: scored.total,
       files: { qp: `tests/${test.id}/qp.pdf`, solution: `tests/${test.id}/solution.pdf` },
@@ -765,7 +777,7 @@ DATA: ${JSON.stringify(compact)}`;
     const o = a.stats.overall;
     return {
       testId: a.testId, name: a.name, date: a.date, type: a.type, numQ: a.numQ, series: a.series || '', testNo: a.testNo || '',
-      official: !!a.official, lite: !!a.lite, score: a.score, total: a.total,
+      official: !!a.official, lite: !!a.lite, liteVersion: a.liteVersion || (a.lite ? 1 : undefined), score: a.score, total: a.total,
       counts: { wrong: o.wrong - o.overconfident, overconfident: o.overconfident, lucky: o.lucky, unmarked: o.unmarked, left: o.left },
       generatedAt: a.generatedAt,
     };
@@ -977,6 +989,12 @@ DATA: ${JSON.stringify(compact)}`;
       <div id="pp-report"></div>
       <details class="pp-card pp-past" id="pp-past"><summary>📚 Past analyses (from GitHub)</summary><div id="pp-past-list" class="pp-muted">Open to load…</div></details>`;
 
+    // Opened from Log Test's "Analyse this test now →": pick that test and jump to the PDF step.
+    if (pendingTestId && [...$id('pp-test').options].some((o) => o.value === pendingTestId)) {
+      $id('pp-test').value = pendingTestId;
+      setTimeout(() => { const d = document.querySelector('.pp-files'); if (d) d.scrollIntoView({ behavior: 'smooth', block: 'center' }); }, 50);
+    }
+    pendingTestId = null;
     renderDetails();
     $id('pp-test').addEventListener('change', renderDetails);
     ['qp', 'sol'].forEach((k) => {
@@ -1109,7 +1127,7 @@ DATA: ${JSON.stringify(compact)}`;
   function bookItems(analyses) {
     const all = [];
     analyses.forEach((a) => a.questions.forEach((q) => {
-      if (BOOK_BUCKETS.includes(q.bucket)) all.push({ ...q, testId: a.testId, testName: a.name, testDate: a.date, lite: !!a.lite, subject: q.subject || 'Unclassified', theme: q.theme || q.topic || 'General' });
+      if (BOOK_BUCKETS.includes(q.bucket) && q.key) all.push({ ...q, testId: a.testId, testName: a.name, testDate: a.date, lite: !!a.lite, subject: q.subject || 'Unclassified', theme: q.theme || q.topic || 'General' });
     }));
     return all;
   }
@@ -1131,10 +1149,19 @@ DATA: ${JSON.stringify(compact)}`;
     return `<span class="pp-rev">${it.box >= 4 ? '🏆 mastered · ' : ''}next in ${days} day${days === 1 ? '' : 's'}</span>`;
   }
 
-  function reasonChips(x) {
+  /** "Why?" reasons: collapsed to one button (or the chosen reason) until you open it. */
+  function reasonChips(x, open) {
     const cur = itemOf(x).reason || '';
-    return `<div class="pp-reasons" data-key="${esc(itemKey(x))}"><span class="pp-muted">Why?</span>${Object.entries(REASONS).map(([id, r]) =>
-      `<button class="pp-reason ${cur === id ? 'active' : ''}" data-reason="${id}" title="${esc(r.label)}">${r.icon} ${esc(r.short)}</button>`).join('')}</div>`;
+    return `<div class="pp-reasons ${open ? 'open' : ''}" data-key="${esc(itemKey(x))}">
+      <button class="pp-reason-toggle" type="button">${cur ? `${REASONS[cur].icon} ${esc(REASONS[cur].short)} <span class="pp-muted">change</span>` : '＋ Why did I get it wrong?'}</button>
+      <span class="pp-reason-list">${Object.entries(REASONS).map(([id, r]) =>
+        `<button class="pp-reason ${cur === id ? 'active' : ''}" data-reason="${id}" title="${esc(r.label)}">${r.icon} ${esc(r.short)}</button>`).join('')}</span></div>`;
+  }
+  function refreshReasonRow(row, x) {
+    const cur = itemOf(x).reason || '';
+    row.querySelectorAll('.pp-reason').forEach((b) => b.classList.toggle('active', b.dataset.reason === cur));
+    row.querySelector('.pp-reason-toggle').innerHTML = cur ? `${REASONS[cur].icon} ${esc(REASONS[cur].short)} <span class="pp-muted">change</span>` : '＋ Why did I get it wrong?';
+    row.classList.remove('open');
   }
 
   function drawMistakes(el, analyses) {
@@ -1180,14 +1207,25 @@ DATA: ${JSON.stringify(compact)}`;
             return `<li class="${cls}"><b>${k}.</b> ${esc(x.options[k])}<em>${mark}</em></li>`;
           }).join('')}</ol>`
         : '';
+      // Reasons apply to answers you gave; a question you left has nothing to diagnose.
+      const why = revisable(x) && x.bucket !== 'left' ? reasonChips(x) : '';
+      const head = `<header><span class="pp-bucket pp-b-${x.bucket}" title="${esc(BUCKETS[x.bucket].hint)}">${BUCKETS[x.bucket].icon} ${BUCKETS[x.bucket].label}</span>
+          <span class="pp-mq">Q${x.q}</span>${tagChips(x)}<span class="pp-mtest">${esc(x.testName)} · ${esc(x.testDate)}</span></header>`;
+      if (!x.question) {
+        // No question text (synced without PDFs, or not found): compact card.
+        return `<article class="pp-mcard pp-mcard-compact pp-tone-${toneOf(x.subject)}">${head}
+          <div class="pp-manswer">Your answer: <b class="${x.response && x.response !== x.key ? 'pp-neg' : ''}">${esc(x.response || '—')}</b> · Correct: <b class="pp-pos">${esc(x.key)}</b>
+            ${x.lite ? '<span class="pp-muted" title="Run 🧪 Analyse with the QP and solution PDFs to add question text, explanation and topic">· no question text</span>' : ''}</div>
+          ${why}${revisable(x) ? `<div class="pp-mfoot">${revisionLabel(itemOf(x))}</div>` : ''}
+        </article>`;
+      }
       return `<article class="pp-mcard pp-tone-${toneOf(x.subject)}">
-        <header><span class="pp-bucket pp-b-${x.bucket}" title="${esc(BUCKETS[x.bucket].hint)}">${BUCKETS[x.bucket].icon} ${BUCKETS[x.bucket].label}</span>
-          <span class="pp-mq">Q${x.q}</span>${tagChips(x)}<span class="pp-mtest">${esc(x.testName)} · ${esc(x.testDate)}</span></header>
-        <div class="pp-mquestion">${esc(x.question || (x.lite ? '(Synced without PDFs: run 🧪 Analyse with the PDFs to add the question text)' : '(question text not found in the PDF)'))}</div>
+        ${head}
+        <div class="pp-mquestion">${esc(x.question)}</div>
         ${opts}
         <div class="pp-manswer">Your answer: <b class="${x.response && x.response !== x.key ? 'pp-neg' : ''}">${esc(x.response || '—')}</b> · Correct: <b class="pp-pos">${esc(x.key)}</b>${x.topic ? ` · <span class="pp-muted">${esc(x.topic)}</span>` : ''}</div>
         ${x.explanation ? `<details class="pp-mexp"><summary>Explanation</summary><p>${esc(x.explanation)}</p></details>` : ''}
-        ${revisable(x) ? `${reasonChips(x)}<div class="pp-mfoot">${revisionLabel(itemOf(x))}</div>` : ''}
+        ${why}${revisable(x) ? `<div class="pp-mfoot">${revisionLabel(itemOf(x))}</div>` : ''}
       </article>`;
     };
 
@@ -1233,12 +1271,13 @@ DATA: ${JSON.stringify(compact)}`;
     // Reason chips update in place (no redraw, so the page doesn't jump).
     const byKey = new Map(shown.map((x) => [itemKey(x), x]));
     el.querySelectorAll('.pp-reasons').forEach((row) => row.addEventListener('click', (e) => {
-      const btn = e.target.closest('.pp-reason');
       const x = byKey.get(row.dataset.key);
-      if (!btn || !x) return;
-      const next = itemOf(x).reason === btn.dataset.reason ? '' : btn.dataset.reason;
-      patchItem(x, { reason: next });
-      row.querySelectorAll('.pp-reason').forEach((b) => b.classList.toggle('active', b.dataset.reason === next));
+      if (!x) return;
+      if (e.target.closest('.pp-reason-toggle')) { row.classList.toggle('open'); return; }
+      const btn = e.target.closest('.pp-reason');
+      if (!btn) return;
+      patchItem(x, { reason: itemOf(x).reason === btn.dataset.reason ? '' : btn.dataset.reason });
+      refreshReasonRow(row, x);
     }));
     const search = $id('pp-mb-search');
     if (search) {
@@ -1293,7 +1332,7 @@ DATA: ${JSON.stringify(compact)}`;
             <div class="pp-rev-result ${hasOpts ? (right ? 'pp-pos' : 'pp-neg') : ''}">${hasOpts ? (right ? '✅ Correct' : `❌ The answer is ${esc(x.key)}`) : `Answer: ${esc(x.key)}`}
               <span class="pp-muted"> · in the test you marked ${esc(x.response || 'nothing')}${x.tags.length ? ' (' + esc(x.tags.join(' ')) + ')' : ''}</span></div>
             ${x.explanation ? `<p class="pp-rev-exp">${esc(x.explanation)}</p>` : ''}
-            ${reasonChips(x)}
+            ${x.bucket !== 'left' ? reasonChips(x, true) : ''}
             <div class="pp-rev-grade">
               <button class="p-btn ${hasOpts && !right ? 'p-btn-primary' : 'p-btn-ghost'}" data-grade="0">❌ Missed it</button>
               <button class="p-btn ${!hasOpts || right ? 'p-btn-primary' : 'p-btn-ghost'}" data-grade="1">✅ Got it</button>
@@ -1311,11 +1350,12 @@ DATA: ${JSON.stringify(compact)}`;
       }));
       const reasons = el.querySelector('.pp-reasons');
       if (reasons) reasons.addEventListener('click', (e) => {
+        if (e.target.closest('.pp-reason-toggle')) { reasons.classList.toggle('open'); return; }
         const btn = e.target.closest('.pp-reason');
         if (!btn) return;
-        const next = itemOf(x).reason === btn.dataset.reason ? '' : btn.dataset.reason;
-        patchItem(x, { reason: next });
-        reasons.querySelectorAll('.pp-reason').forEach((r) => r.classList.toggle('active', r.dataset.reason === next));
+        patchItem(x, { reason: itemOf(x).reason === btn.dataset.reason ? '' : btn.dataset.reason });
+        refreshReasonRow(reasons, x);
+        reasons.classList.add('open');
       });
     };
     draw();
@@ -1376,11 +1416,16 @@ DATA: ${JSON.stringify(compact)}`;
   }
 
   /** Local tests with an answer key that aren't in GitHub yet. */
+  /** Local tests with an answer key that aren't in GitHub yet, or were synced with an older version of the sync. */
   function unsyncedTests(index) {
     const P = api();
-    const inVault = new Set(index.map((x) => x.testId));
+    const byId = new Map(index.map((x) => [x.testId, x]));
     const deleted = P.pGetDeleted();
-    return P.pGetTests().filter((t) => !deleted.includes(t.id) && !inVault.has(t.id) && Object.keys(t.keys || {}).length);
+    return P.pGetTests().filter((t) => {
+      if (deleted.includes(t.id) || !Object.keys(t.keys || {}).length) return false;
+      const v = byId.get(t.id);
+      return !v || (v.lite && (v.liteVersion || 1) < LITE_VERSION);
+    });
   }
 
   async function syncOldTests(btn) {
@@ -1393,7 +1438,8 @@ DATA: ${JSON.stringify(compact)}`;
         status.textContent = `Saving ${i + 1}/${todo.length}: ${todo[i].name}…`;
         const a = liteAnalysis(todo[i]);
         await vaultPut(`tests/${a.testId}/analysis.json`, textToB64(JSON.stringify(a, null, 1)), `${a.testId}: synced from browser`);
-        index.push(indexEntry(a));
+        const at = index.findIndex((x) => x.testId === a.testId);
+        if (at >= 0) index[at] = indexEntry(a); else index.push(indexEntry(a));
         cache.set(a.testId, a);
       }
       if (todo.length) await vaultPut('index.json', textToB64(JSON.stringify(index, null, 1)), `index: synced ${todo.length} old tests`);
@@ -1489,7 +1535,7 @@ DATA: ${JSON.stringify(compact)}`;
         </div>
         <label class="pp-target-in">🎯 Target score <input id="pp-target" type="number" min="0" max="${total}" step="1" class="p-input" value="${target ?? ''}" placeholder="e.g. 110" /></label>
       </div>
-      ${unsynced.length ? `<div class="pp-card pp-sync"><b>⬆️ ${unsynced.length} older test${unsynced.length === 1 ? '' : 's'} in this browser ${unsynced.length === 1 ? 'is' : 'are'} not in GitHub yet.</b>
+      ${unsynced.length ? `<div class="pp-card pp-sync"><b>⬆️ ${unsynced.length} older test${unsynced.length === 1 ? '' : 's'} in this browser ${unsynced.length === 1 ? 'needs' : 'need'} syncing to GitHub (new, or synced before the latest fixes).</b>
         <span class="pp-muted">Sync copies your answers, key, tags and subjects so Progress covers your full history. No PDFs or AI needed.</span>
         <div><button class="p-btn p-btn-primary" id="pp-sync">Sync old tests</button> <span id="pp-sync-status" class="pp-muted"></span></div></div>` : ''}
       ${!rows.length ? `<div class="pp-card">No ${prog.type} tests in GitHub yet. Analyse a test${unsynced.length ? ' or sync your old ones above' : ''} to see progress.</div>` : `
@@ -1755,6 +1801,14 @@ DATA: ${JSON.stringify(compact)}`;
       if (vf) { e.stopPropagation(); openVaultFile(vf.dataset.vaultFile); return; }
       const open = e.target.closest('[data-open-mb]');
       if (open) { Object.assign(mb, { test: open.dataset.openMb, bucket: '', subject: '', theme: '', reason: '' }); showPane('mistakes'); return; }
+      const go = e.target.closest('[data-analyse-test]');
+      if (go) {
+        pendingTestId = go.dataset.analyseTest;
+        const msg = $id('p-save-msg');
+        if (msg) msg.style.display = 'none';
+        showPane('analyse');
+        return;
+      }
       const topic = e.target.closest('[data-mb-subject]');
       if (topic) { Object.assign(mb, { test: '', bucket: '', reason: '', subject: topic.dataset.mbSubject, theme: topic.dataset.mbTheme || '' }); showPane('mistakes'); return; }
       const past = e.target.closest('[data-past]');
